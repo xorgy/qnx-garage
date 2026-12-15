@@ -18,6 +18,10 @@
  *   one copy), or with nothing at all when the device wrote into the
  *   client's own shared memory (DCMD_VBLK_READ).
  * - DMA buffers are kept for reuse, by size.
+ *
+ * The device's flush command (VIRTIO_BLK_F_FLUSH) is not negotiated, so the
+ * device completes a write once it is on stable storage: fsync() has nothing
+ * to do.
  */
 
 #include <errno.h>
@@ -25,6 +29,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -57,7 +62,6 @@ struct vblk_ocb;
 #define VIRTIO_BLK_F_SEG_MAX 2
 #define VIRTIO_BLK_F_RO 5
 #define VIRTIO_BLK_F_BLK_SIZE 6
-#define VIRTIO_BLK_F_FLUSH 9
 #define VIRTIO_BLK_F_MQ 12
 
 #define VIRTIO_BLK_T_IN 0
@@ -69,9 +73,13 @@ struct vblk_ocb;
 #define MAX_QUEUES 8
 #define QUEUE_MAX 256
 /* Data segments a request takes at most (one per physically contiguous
- * run of a client's memory, or one for a DMA buffer).
+ * run of a client's memory, or one for a DMA buffer): what the largest
+ * queue has descriptors for, beside the header's and the status's.  The
+ * device and its queues may take less (g.seg_max).
  */
-#define MAX_SEGS 64
+#define MAX_SEGS (QUEUE_MAX - 2)
+/* Logical block sizes a device may have: 512 to 64 KiB. */
+#define BLOCK_MAX 65536u
 /* Bounce buffer sizes: 64 KiB << class, up to VBLK_QNX_MAX_TRANSFER. */
 #define BOUNCE_CLASSES 5
 #define BOUNCE_KEEP 16
@@ -125,6 +133,9 @@ struct req {
    struct vblk_ocb *ocb; /* REQ_DIRECT */
    struct bounce *bounce;
    size_t skip, len; /* the reply: len bytes of the bounce from skip */
+   size_t span;      /* reads: the data's bytes, from the device */
+   uint32_t written; /* what the device says it wrote, with the status */
+   bool submitted;   /* the device has it; under the queue's lock */
    struct blk_outhdr *hdr;
    uint64_t hdr_phys;
    volatile uint8_t *status;
@@ -146,9 +157,10 @@ static struct {
    iofunc_attr_t attr;
    struct vpci pci;
    uint64_t sectors;
-   uint32_t block_size;
+   uint32_t block_size; /* what requests' positions and sizes are multiples of */
    uint32_t seg_max;
    uint32_t size_max;
+   size_t max_transfer; /* bytes a request of one contiguous buffer takes */
    bool read_only;
    unsigned nqueues;
    struct queue queues[MAX_QUEUES];
@@ -159,6 +171,11 @@ static struct {
    unsigned kept[BOUNCE_CLASSES];
 
    pthread_mutex_t ocb_lock;
+
+   /* The device failed, and was reset: requests fail.  Written with every
+    * queue's lock held, read with any.
+    */
+   bool lost;
 } g;
 
 static struct bounce *
@@ -181,11 +198,12 @@ bounce_get(size_t size)
       return b;
 
    b = calloc(1, sizeof(*b));
-   if (!b)
-      return NULL;
-   b->cls = cls;
-   b->ptr = dma_alloc((size_t)65536 << cls, &b->phys);
-   if (!b->ptr) {
+   if (b) {
+      b->cls = cls;
+      b->ptr = dma_alloc((size_t)65536 << cls, &b->phys);
+   }
+   if (!b || !b->ptr) {
+      log_err_counted("no memory for a DMA buffer of %zu KiB", (size_t)64 << cls);
       free(b);
       return NULL;
    }
@@ -211,17 +229,24 @@ bounce_put(struct bounce *b)
    }
 }
 
-/* Takes a request of the next queue in turn, waiting for one to be free. */
+/* Takes a request of the next queue in turn, waiting for one to be free.
+ * Returns NULL if the device is lost.
+ */
 static struct req *
 req_get(void)
 {
    struct queue *q = &g.queues[atomic_fetch_add(&g.next_queue, 1) % g.nqueues];
    pthread_mutex_lock(&q->lock);
-   while (!q->free)
+   while (!q->free && !g.lost)
       pthread_cond_wait(&q->freed, &q->lock);
-   struct req *r = q->free;
-   q->free = r->next;
+   struct req *r = g.lost ? NULL : q->free;
+   if (r)
+      q->free = r->next;
    pthread_mutex_unlock(&q->lock);
+   if (!r) {
+      log_err_counted("request refused: the device failed");
+      return NULL;
+   }
    r->next = NULL;
    r->bounce = NULL;
    return r;
@@ -234,26 +259,41 @@ req_put_locked(struct req *r)
    struct queue *q = r->q;
    r->next = q->free;
    q->free = r;
-   pthread_cond_signal(&q->freed);
+   /* Waits for descriptors are on it too: all of them look again. */
+   pthread_cond_broadcast(&q->freed);
 }
 
-/* Describes len bytes of physically contiguous memory at phys as data
- * segments the device takes (of size_max bytes at most, if it says), up
- * to as many as a request may have.  Returns how many bytes they cover.
- */
-static size_t
-segments(uint64_t phys, size_t len, struct vq_buf *data, unsigned *nsegs)
+static void
+req_put(struct req *r)
 {
-   const size_t seg = g.size_max ? g.size_max : len;
-   const unsigned max = g.seg_max < MAX_SEGS ? g.seg_max : MAX_SEGS;
-   size_t done = 0;
-   *nsegs = 0;
-   while (done < len && *nsegs < max) {
-      const size_t n = len - done < seg ? len - done : seg;
-      data[(*nsegs)++] = (struct vq_buf){.phys = phys + done, .len = (uint32_t)n};
-      done += n;
+   pthread_mutex_lock(&r->q->lock);
+   req_put_locked(r);
+   pthread_mutex_unlock(&r->q->lock);
+}
+
+/* Adds len bytes of physically contiguous memory at phys to a request's
+ * data segments: to the last, if it ends there, and in pieces of size_max
+ * bytes at most, if the device says.  Returns false if they are more
+ * segments than a request may have.
+ */
+static bool
+add_segments(uint64_t phys, size_t len, struct vq_buf *data, unsigned *nsegs)
+{
+   const size_t seg = g.size_max ? g.size_max : UINT32_MAX;
+   while (len) {
+      struct vq_buf *last = *nsegs ? &data[*nsegs - 1] : NULL;
+      if (!last || last->phys + last->len != phys || last->len >= seg) {
+         if (*nsegs == g.seg_max)
+            return false;
+         last = &data[(*nsegs)++];
+         *last = (struct vq_buf){.phys = phys};
+      }
+      const size_t n = len < seg - last->len ? len : seg - last->len;
+      last->len += (uint32_t)n;
+      phys += n;
+      len -= n;
    }
-   return done;
+   return true;
 }
 
 /* Puts a request (its header set) with its data segments on its queue. */
@@ -272,13 +312,19 @@ req_submit(struct req *r, const struct vq_buf *data, unsigned nsegs, bool in)
    const unsigned out = in ? 1 : 1 + nsegs;
    struct queue *q = r->q;
    pthread_mutex_lock(&q->lock);
-   while (!vq_add(&q->vq, bufs, out, n - out, r)) {
+   while (g.lost || !vq_add(&q->vq, bufs, out, n - out, r)) {
+      if (g.lost) {
+         pthread_mutex_unlock(&q->lock);
+         return EIO;
+      }
       if (q->vq.num_free == q->vq.size) {
          pthread_mutex_unlock(&q->lock);
          return E2BIG; /* more segments than the queue has descriptors */
       }
       pthread_cond_wait(&q->freed, &q->lock);
    }
+   r->written = 0;
+   r->submitted = true;
    vq_kick(&q->vq);
    pthread_mutex_unlock(&q->lock);
    return 0;
@@ -286,11 +332,22 @@ req_submit(struct req *r, const struct vq_buf *data, unsigned nsegs, bool in)
 
 static void ocb_read_done(struct vblk_ocb *o);
 
-/* Replies for a request the device is done with, and frees it. */
+/* Replies for a request the device is done with, and frees what it held. */
 static void
 req_complete(struct req *r)
 {
-   const bool ok = *r->status == VIRTIO_BLK_S_OK;
+   const uint8_t status = *r->status;
+   bool ok = status == VIRTIO_BLK_S_OK;
+   if (!ok) {
+      log_err_counted("%s at sector %" PRIu64 " failed: status %u",
+                      r->kind == REQ_WRITE ? "write" : "read", r->hdr->sector,
+                      status);
+   } else if (r->kind != REQ_WRITE && r->written < r->span + 1) {
+      /* The rest of the buffer is an earlier request's: not for this one. */
+      log_err_counted("read at sector %" PRIu64 " came short: %u of %zu bytes",
+                      r->hdr->sector, r->written, r->span + 1);
+      ok = false;
+   }
    switch (r->kind) {
    case REQ_READ:
       if (ok)
@@ -309,10 +366,8 @@ req_complete(struct req *r)
       }
       break;
    }
-   if (!ok) {
-      log_err("request failed: status %u", *r->status);
+   if (!ok)
       MsgError(r->rcvid, EIO);
-   }
    if (r->kind == REQ_DIRECT) {
       ocb_read_done(r->ocb);
       r->ocb = NULL;
@@ -321,21 +376,37 @@ req_complete(struct req *r)
    r->bounce = NULL;
 }
 
-static unsigned
+static void
 drain_locked(struct queue *q, struct req **done)
 {
-   unsigned n = 0;
    struct req *r;
    uint32_t len;
-   while ((r = vq_get_used(&q->vq, &len))) {
+   /* (once it's lost, its requests are failed: what it completed too) */
+   while (!g.lost && (r = vq_get_used(&q->vq, &len))) {
+      r->submitted = false;
+      r->written = len;
       r->next = *done;
       *done = r;
-      n++;
    }
-   return n;
 }
 
+/* Replies to done requests, of any queues, and frees them. */
 static void
+complete(struct req *done)
+{
+   /* Outside the queues' locks: replies copy. */
+   while (done) {
+      struct req *next = done->next;
+      req_complete(done);
+      req_put(done);
+      done = next;
+   }
+}
+
+/* Takes what the device is done with.  Returns whether it can go on: the
+ * queue isn't broken.
+ */
+static bool
 drain(struct queue *q)
 {
    struct req *done = NULL;
@@ -343,23 +414,56 @@ drain(struct queue *q)
    drain_locked(q, &done);
    if (done)
       pthread_cond_broadcast(&q->freed); /* descriptors came free */
+   const bool broken = q->vq.broken && !g.lost;
    pthread_mutex_unlock(&q->lock);
+   complete(done);
+   return !broken;
+}
 
-   /* Reply outside the lock: replies copy. */
-   struct req *r = done;
-   while (r) {
-      req_complete(r);
-      r = r->next;
-   }
-   if (done) {
-      pthread_mutex_lock(&q->lock);
-      for (r = done; r;) {
-         struct req *next = r->next;
-         req_put_locked(r);
-         r = next;
+/* The device failed: it completes nothing more.  Resets it, so that it
+ * leaves the requests' memory alone, and fails them.
+ */
+static void
+lose_device(const char *why)
+{
+   struct req *failed = NULL;
+   for (unsigned i = 0; i < g.nqueues; i++)
+      pthread_mutex_lock(&g.queues[i].lock);
+   if (!g.lost) {
+      log_err("%s: resetting the device; requests fail from here on", why);
+      g.lost = true;
+      /* (if it doesn't reset, the memory is still its own: so are the
+       * requests, and their clients wait)
+       */
+      const bool reset = !vpci_reset(&g.pci);
+      for (unsigned i = 0; i < g.nqueues; i++) {
+         struct queue *q = &g.queues[i];
+         for (unsigned j = 0; reset && j < q->vq.size / 3u; j++) {
+            struct req *r = &q->reqs[j];
+            if (!r->submitted)
+               continue;
+            r->submitted = false;
+            r->next = failed;
+            failed = r;
+         }
+         pthread_cond_broadcast(&q->freed);
       }
-      pthread_mutex_unlock(&q->lock);
    }
+   for (unsigned i = g.nqueues; i-- > 0;)
+      pthread_mutex_unlock(&g.queues[i].lock);
+   complete(failed);
+}
+
+/* Whether the queue waits for the device, in which case it's worth asking
+ * the device if it failed.
+ */
+static bool
+waiting(struct queue *q)
+{
+   pthread_mutex_lock(&q->lock);
+   const bool some = !g.lost && q->vq.num_free != q->vq.size;
+   pthread_mutex_unlock(&q->lock);
+   return some;
 }
 
 /* One per interrupt: the queues on it (all of them, without MSI-X). */
@@ -394,16 +498,21 @@ irq_thread(void *arg)
          TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_INTR, NULL, &timeout,
                       NULL);
          interrupted = InterruptWait(0, NULL) != -1;
+         if (!interrupted && errno != ETIMEDOUT)
+            usleep(1000); /* don't spin, at this priority */
       } else {
          usleep(1000);
       }
       if (interrupted && !g.pci.msix)
          (void)vpci_isr(&g.pci);
-      if (q) {
-         drain(q);
-      } else {
-         for (unsigned i = 0; i < g.nqueues; i++)
-            drain(&g.queues[i]);
+      const unsigned first = q ? q->index : 0;
+      const unsigned end = q ? q->index + 1 : g.nqueues;
+      for (unsigned i = first; i < end; i++) {
+         if (!drain(&g.queues[i]))
+            lose_device("a queue is broken");
+         else if (!interrupted && waiting(&g.queues[i]) &&
+                  vpci_needs_reset(&g.pci))
+            lose_device("the device says that it failed");
       }
       if (interrupted)
          InterruptUnmask(irq, id);
@@ -476,6 +585,32 @@ io_offset(io_read_t *msg, uint32_t xtype, RESMGR_OCB_T *o, off64_t *offset,
    }
 }
 
+/* Submits a read or write of len bytes of its bounce buffer; the open is
+ * then at next, unless that is -1.
+ */
+static int
+submit_bounce(struct req *r, struct vblk_ocb *o, off64_t next, size_t len,
+              bool in)
+{
+   /* Set first: once it's submitted, the client may be back for more. */
+   const off64_t before = o->base.offset;
+   if (next != -1)
+      o->base.offset = next;
+   struct vq_buf data[MAX_SEGS];
+   unsigned nsegs = 0;
+   const int status = add_segments(r->bounce->phys, len, data, &nsegs)
+                         ? req_submit(r, data, nsegs, in)
+                         : E2BIG;
+   if (status) {
+      o->base.offset = before;
+      bounce_put(r->bounce);
+      r->bounce = NULL;
+      req_put(r);
+      return status;
+   }
+   return _RESMGR_NOREPLY;
+}
+
 static int
 io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *o)
 {
@@ -485,70 +620,46 @@ io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *o)
    off64_t offset = 0;
    bool explicit;
    status = io_offset(msg, msg->i.xtype, o, &offset, &explicit);
-   log_dbg("read %zu at %jd (xtype 0x%x): %d", (size_t)msg->i.nbytes,
+   log_dbg("read %zu at %jd (xtype 0x%x): %d", (size_t)_IO_READ_GET_NBYTES(msg),
            (intmax_t)offset, (unsigned)msg->i.xtype, status);
    if (status != EOK)
       return status;
 
    const uint64_t size = g.sectors * SECTOR;
+   uint64_t n = _IO_READ_GET_NBYTES(msg);
    if (offset < 0)
       return EINVAL;
-   if ((uint64_t)offset >= size || !msg->i.nbytes) {
+   if ((uint64_t)offset >= size || !n) {
       MsgReply(ctp->rcvid, 0, NULL, 0);
       return _RESMGR_NOREPLY;
    }
-   size_t n = msg->i.nbytes;
-   if (n > VBLK_QNX_MAX_TRANSFER)
-      n = VBLK_QNX_MAX_TRANSFER;
+
+   /* The whole blocks around it, as many as a request takes. */
+   const size_t skip = (size_t)((uint64_t)offset % g.block_size);
+   const uint64_t start = (uint64_t)offset - skip;
+   if (n > g.max_transfer - skip)
+      n = g.max_transfer - skip;
    if (n > size - (uint64_t)offset)
       n = size - (uint64_t)offset;
+   const size_t span =
+      (skip + (size_t)n + g.block_size - 1) & ~(size_t)(g.block_size - 1);
 
-   const uint64_t sector = (uint64_t)offset / SECTOR;
-   const size_t skip = (size_t)((uint64_t)offset % SECTOR);
-   size_t span = (skip + n + SECTOR - 1) & ~(size_t)(SECTOR - 1);
-   /* An unaligned read of the most, or one of more than a request's
-    * segments take: a little less.
-    */
-   size_t most = VBLK_QNX_MAX_TRANSFER;
-   if (g.size_max) {
-      const unsigned max = g.seg_max < MAX_SEGS ? g.seg_max : MAX_SEGS;
-      const size_t take = ((size_t)g.size_max * max) & ~(size_t)(SECTOR - 1);
-      if (take < most)
-         most = take;
-   }
-   if (span > most) {
-      span = most;
-      n = span - skip;
-   }
-
-   struct req *r = req_get();
-   r->bounce = bounce_get(span);
-   if (!r->bounce) {
-      pthread_mutex_lock(&r->q->lock);
-      req_put_locked(r);
-      pthread_mutex_unlock(&r->q->lock);
+   struct bounce *b = bounce_get(span);
+   if (!b)
       return ENOMEM;
+   struct req *r = req_get();
+   if (!r) {
+      bounce_put(b);
+      return EIO;
    }
+   r->bounce = b;
    r->kind = REQ_READ;
    r->rcvid = ctp->rcvid;
    r->skip = skip;
-   r->len = n;
-   *r->hdr = (struct blk_outhdr){.type = VIRTIO_BLK_T_IN, .sector = sector};
-
-   struct vq_buf data[MAX_SEGS];
-   unsigned nsegs;
-   segments(r->bounce->phys, span, data, &nsegs);
-   if (!explicit)
-      o->base.offset = offset + (off64_t)n;
-   status = req_submit(r, data, nsegs, true);
-   if (status) {
-      bounce_put(r->bounce);
-      pthread_mutex_lock(&r->q->lock);
-      req_put_locked(r);
-      pthread_mutex_unlock(&r->q->lock);
-      return status;
-   }
-   return _RESMGR_NOREPLY;
+   r->len = (size_t)n;
+   r->span = span;
+   *r->hdr = (struct blk_outhdr){.type = VIRTIO_BLK_T_IN, .sector = start / SECTOR};
+   return submit_bounce(r, o, explicit ? -1 : offset + (off64_t)n, span, true);
 }
 
 static int
@@ -565,54 +676,46 @@ io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *o)
    if (status != EOK)
       return status;
 
-   size_t n = msg->i.nbytes;
    const uint64_t size = g.sectors * SECTOR;
-   if (offset < 0 || offset % SECTOR || n % SECTOR || n > VBLK_QNX_MAX_TRANSFER ||
-       (uint64_t)offset + n > size)
+   uint64_t n = _IO_WRITE_GET_NBYTES(msg);
+   if (offset < 0 || offset % g.block_size || n % g.block_size)
       return EINVAL;
    if (!n) {
       MsgReply(ctp->rcvid, 0, NULL, 0);
       return _RESMGR_NOREPLY;
    }
+   if ((uint64_t)offset >= size)
+      return ENOSPC;
+   /* More than a request takes, or than there is: a shorter write. */
+   if (n > g.max_transfer)
+      n = g.max_transfer;
+   if (n > size - (uint64_t)offset)
+      n = size - (uint64_t)offset;
 
-   struct req *r = req_get();
-   r->bounce = bounce_get(n);
+   struct bounce *b = bounce_get((size_t)n);
+   if (!b)
+      return ENOMEM;
    const size_t at = sizeof(msg->i) + ((msg->i.xtype & _IO_XTYPE_MASK) ==
-                                              _IO_XTYPE_OFFSET
+                                             _IO_XTYPE_OFFSET
                                           ? sizeof(struct _xtype_offset)
                                           : 0);
-   if (!r->bounce || resmgr_msgread(ctp, r->bounce->ptr, n, at) != (ssize_t)n) {
-      bounce_put(r->bounce);
-      pthread_mutex_lock(&r->q->lock);
-      req_put_locked(r);
-      pthread_mutex_unlock(&r->q->lock);
-      return r->bounce ? EFAULT : ENOMEM;
+   if (resmgr_msgread(ctp, b->ptr, (size_t)n, at) != (ssize_t)n) {
+      bounce_put(b);
+      return EFAULT;
    }
+   struct req *r = req_get();
+   if (!r) {
+      bounce_put(b);
+      return EIO;
+   }
+   r->bounce = b;
    r->kind = REQ_WRITE;
    r->rcvid = ctp->rcvid;
-   r->len = n;
+   r->len = (size_t)n;
    *r->hdr = (struct blk_outhdr){.type = VIRTIO_BLK_T_OUT,
                                  .sector = (uint64_t)offset / SECTOR};
-   /* (more than the device takes at once: a shorter write) */
-   struct vq_buf data[MAX_SEGS];
-   unsigned nsegs;
-   const size_t covered = segments(r->bounce->phys, n, data, &nsegs);
-   if (covered < n) {
-      n = covered & ~(size_t)(SECTOR - 1);
-      segments(r->bounce->phys, n, data, &nsegs);
-      r->len = n;
-   }
-   if (!explicit)
-      o->base.offset = offset + (off64_t)n;
-   status = req_submit(r, data, nsegs, false);
-   if (status) {
-      bounce_put(r->bounce);
-      pthread_mutex_lock(&r->q->lock);
-      req_put_locked(r);
-      pthread_mutex_unlock(&r->q->lock);
-      return status;
-   }
-   return _RESMGR_NOREPLY;
+   return submit_bounce(r, o, explicit ? -1 : offset + (off64_t)n, (size_t)n,
+                        false);
 }
 
 static int
@@ -656,7 +759,8 @@ attach(struct vblk_ocb *o, struct vblk_qnx_attach *args)
     */
    for (uint64_t i = 0; i < npages;) {
       off_t off;
-      size_t contig;
+      size_t contig = 0;
+      errno = 0;
       if (mem_offset((uint8_t *)ptr + i * PAGE, NOFD,
                        (size_t)((npages - i) * PAGE), &off, &contig) != 0 ||
           contig < PAGE) {
@@ -688,9 +792,11 @@ read_direct(resmgr_context_t *ctp, struct vblk_ocb *o,
    while (a && a->id != args->id)
       a = a->next;
    const uint64_t len = (uint64_t)args->count * SECTOR;
-   if (!a || !args->count || args->offset % SECTOR ||
-       args->offset + len > a->size || args->sector + args->count > g.sectors ||
-       len > VBLK_QNX_MAX_TRANSFER)
+   if (!a || !args->count || len > VBLK_QNX_MAX_TRANSFER ||
+       args->offset % SECTOR || args->offset > a->size ||
+       len > a->size - args->offset || args->sector > g.sectors ||
+       args->count > g.sectors - args->sector ||
+       (args->sector * SECTOR | len) % g.block_size)
       return EINVAL;
 
    /* The memory's physically contiguous runs, each a segment. */
@@ -698,35 +804,33 @@ read_direct(resmgr_context_t *ctp, struct vblk_ocb *o,
    unsigned nsegs = 0;
    const uint64_t end = args->offset + len;
    for (uint64_t at = args->offset; at < end;) {
-      const uint64_t phys = a->pages[at / PAGE] + at % PAGE;
       uint64_t piece = PAGE - at % PAGE;
       if (piece > end - at)
          piece = end - at;
-      struct vq_buf *last = nsegs ? &data[nsegs - 1] : NULL;
-      if (last && last->phys + last->len == phys &&
-          (!g.size_max || last->len + piece <= g.size_max)) {
-         last->len += (uint32_t)piece;
-      } else {
-         if (nsegs == MAX_SEGS || nsegs == g.seg_max)
-            return E2BIG;
-         data[nsegs++] = (struct vq_buf){.phys = phys, .len = (uint32_t)piece};
+      if (!add_segments(a->pages[at / PAGE] + at % PAGE, (size_t)piece, data,
+                        &nsegs)) {
+         log_err_counted("read of %" PRIu64 " KiB into memory of more pieces than "
+                         "the device takes (%u)", len >> 10, g.seg_max);
+         return E2BIG;
       }
       at += piece;
    }
 
    struct req *r = req_get();
+   if (!r)
+      return EIO;
    r->kind = REQ_DIRECT;
    r->rcvid = ctp->rcvid;
    r->ocb = o;
+   r->span = (size_t)len;
    *r->hdr = (struct blk_outhdr){.type = VIRTIO_BLK_T_IN, .sector = args->sector};
    pthread_mutex_lock(&g.ocb_lock);
    o->reads++;
    pthread_mutex_unlock(&g.ocb_lock);
    const int status = req_submit(r, data, nsegs, true);
    if (status) {
-      pthread_mutex_lock(&r->q->lock);
-      req_put_locked(r);
-      pthread_mutex_unlock(&r->q->lock);
+      r->ocb = NULL;
+      req_put(r);
       ocb_read_done(o);
       return status;
    }
@@ -745,18 +849,19 @@ io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o)
    case DCMD_CAM_DEVINFO: {
       /* What io-blk asks a disk (devb-loopback, of its fd) */
       const uint64_t heads = 255, tracks = 63;
+      const uint64_t blocks = g.sectors / (g.block_size / SECTOR);
       cam_devinfo_t info = {
-         .num_sctrs = g.sectors > UINT32_MAX ? UINT32_MAX : (uint32_t)g.sectors,
-         .num_sctrs64 = g.sectors,
+         .num_sctrs = blocks > UINT32_MAX ? UINT32_MAX : (uint32_t)blocks,
+         .num_sctrs64 = blocks,
          .heads = (uint32_t)heads,
          .tracks = (uint32_t)tracks,
-         .cylinders = (uint32_t)(g.sectors / (heads * tracks)),
-         .sctr_size = SECTOR,
+         .cylinders = (uint32_t)(blocks / (heads * tracks)),
+         .sctr_size = g.block_size,
          .flags = DEV_NON_ROTATING | DEV_DMA_64BIT |
                   (g.read_only ? DEV_RDONLY : 0),
          .type = D_DIR_ACC,
-         .xfer_len_max = VBLK_QNX_MAX_TRANSFER / SECTOR,
-         .xfer_len_optimal = g.block_size > SECTOR ? g.block_size / SECTOR : 8,
+         .xfer_len_max = VBLK_QNX_MAX_TRANSFER / g.block_size,
+         .xfer_len_optimal = g.block_size < PAGE ? PAGE / g.block_size : 1,
          .xfer_len_granularity = 1,
       };
       return reply_devctl(ctp, &info, sizeof(info));
@@ -776,8 +881,13 @@ io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *o)
       struct vblk_qnx_attach args;
       if (msg->i.nbytes < sizeof(args))
          return EINVAL;
+      if (!(o->base.ioflag & _IO_FLAG_RD))
+         return EBADF;
       memcpy(&args, data, sizeof(args));
       status = attach(o, &args);
+      if (status)
+         log_err_counted("cannot share %" PRIu64 " KiB of a client's memory: %s",
+                         args.size >> 10, strerror(status));
       return status ? status : reply_devctl(ctp, &args, sizeof(args));
    }
    case DCMD_VBLK_READ: {
@@ -819,6 +929,8 @@ queue_init(struct queue *q, unsigned index, uint16_t vector, int irq)
    pthread_cond_init(&q->freed, NULL);
 
    /* A request takes three descriptors at least. */
+   if (q->vq.size < 3)
+      return ENOTSUP;
    const unsigned nreqs = q->vq.size / 3;
    q->reqs = calloc(nreqs, sizeof(*q->reqs));
    uint64_t phys;
@@ -854,6 +966,11 @@ device_init(unsigned instance, unsigned max_queues)
    if (ret)
       return ret;
    const uint64_t f = g.pci.features;
+   if (!g.pci.device_cfg || g.pci.device_cfg_len < 40) {
+      log_err("the device has no configuration");
+      vpci_fail(&g.pci);
+      return EIO;
+   }
 
    uint8_t cfg[40] = {0};
    vpci_read_device_cfg(&g.pci, 0, cfg, sizeof(cfg));
@@ -864,12 +981,20 @@ device_init(unsigned instance, unsigned max_queues)
    if (f & (1ull << VIRTIO_BLK_F_SEG_MAX)) {
       uint32_t seg_max;
       memcpy(&seg_max, cfg + 12, 4);
-      if (seg_max && seg_max < g.seg_max)
-         g.seg_max = seg_max;
+      if (seg_max)
+         g.seg_max = seg_max < MAX_SEGS ? seg_max : MAX_SEGS;
    }
    g.block_size = SECTOR;
    if (f & (1ull << VIRTIO_BLK_F_BLK_SIZE))
       memcpy(&g.block_size, cfg + 20, 4);
+   if (g.block_size < SECTOR || g.block_size > BLOCK_MAX ||
+       (g.block_size & (g.block_size - 1))) {
+      log_err("the device's block size is %u", g.block_size);
+      vpci_fail(&g.pci);
+      return ENOTSUP;
+   }
+   /* (a last part of a block can't be read or written) */
+   g.sectors -= g.sectors % (g.block_size / SECTOR);
    g.read_only = f & (1ull << VIRTIO_BLK_F_RO);
    uint16_t nq = 1;
    if (f & (1ull << VIRTIO_BLK_F_MQ))
@@ -896,19 +1021,30 @@ device_init(unsigned instance, unsigned max_queues)
          vpci_fail(&g.pci);
          return ret;
       }
+      if (g.seg_max > g.queues[i].vq.size - 2u)
+         g.seg_max = g.queues[i].vq.size - 2u;
+   }
+   g.max_transfer = VBLK_QNX_MAX_TRANSFER;
+   if (g.size_max && g.max_transfer / g.size_max >= g.seg_max)
+      g.max_transfer = ((size_t)g.size_max * g.seg_max) & ~(size_t)(g.block_size - 1);
+   if (!g.max_transfer) {
+      log_err("requests of %u segments of %u bytes don't hold a block of %u",
+              g.seg_max, g.size_max, g.block_size);
+      vpci_fail(&g.pci);
+      return ENOTSUP;
    }
    vpci_driver_ok(&g.pci);
    pthread_mutex_init(&g.bounce_lock, NULL);
    pthread_mutex_init(&g.ocb_lock, NULL);
 
    log_info("virtio-blk at %u:%u.%u: %" PRIu64 " MiB%s, %u queue(s) of %u, "
-            "%s, segments %u%s",
+            "%s, blocks of %u, segments %u%s",
             PCI_BUS(g.pci.bdf), PCI_DEV(g.pci.bdf), PCI_FUNC(g.pci.bdf),
             g.sectors * SECTOR >> 20, g.read_only ? " (read only)" : "",
             g.nqueues, g.queues[0].vq.size,
             own_vectors ? "an MSI-X vector each"
                         : (g.pci.msix ? "one MSI-X vector" : "legacy interrupt"),
-            g.seg_max, g.size_max ? " (size limited)" : "");
+            g.block_size, g.seg_max, g.size_max ? " (size limited)" : "");
 
    const unsigned threads = own_vectors ? queues : 1;
    for (unsigned i = 0; i < threads; i++) {
@@ -927,6 +1063,26 @@ device_init(unsigned instance, unsigned max_queues)
          return ret;
    }
    return 0;
+}
+
+/* Resets the device and exits, on a signal to terminate: the device must
+ * not write to memory that is no longer this process's.
+ */
+static void *
+stop_device(void *arg)
+{
+   const sigset_t *signals = arg;
+   int signal;
+   while (sigwait(signals, &signal))
+      ;
+   /* Nothing more is submitted (or touches the device): the process exits
+    * with these held, and its clients' requests fail with it.
+    */
+   for (unsigned i = 0; i < g.nqueues; i++)
+      pthread_mutex_lock(&g.queues[i].lock);
+   log_info("signal %d: resetting the device", signal);
+   vpci_reset(&g.pci);
+   _exit(0);
 }
 
 static void
@@ -991,8 +1147,27 @@ main(int argc, char **argv)
        !access("/proc/boot/pci_cap-0x11.so", F_OK))
       setenv("PCI_CAP_MODULE_DIR", "/proc/boot", 0);
 
+   /* For stop_device(), in every thread.  Those ignored (by nohup, say) stay so. */
+   static sigset_t stop_signals;
+   sigemptyset(&stop_signals);
+   sigaddset(&stop_signals, SIGTERM);
+   static const int others[] = {SIGINT, SIGHUP};
+   for (unsigned i = 0; i < 2; i++) {
+      struct sigaction act;
+      if (!sigaction(others[i], NULL, &act) && act.sa_handler != SIG_IGN)
+         sigaddset(&stop_signals, others[i]);
+   }
+   pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+
    if (device_init(instance, max_queues))
       return 1;
+   pthread_t stop_thread;
+   const int err = pthread_create(&stop_thread, NULL, stop_device, &stop_signals);
+   if (err) {
+      log_err("pthread_create: %s", strerror(err));
+      return 1;
+   }
+   pthread_detach(stop_thread);
 
    dispatch_t *dpp = dispatch_create();
    if (!dpp) {
@@ -1015,7 +1190,7 @@ main(int argc, char **argv)
    };
    static iofunc_mount_t mount = {.funcs = &ocb_funcs};
    /* stat()'s st_blksize: devb-loopback takes it for the sector size */
-   mount.blocksize = SECTOR;
+   mount.blocksize = g.block_size;
    iofunc_attr_init(&g.attr, S_IFBLK | (g.read_only ? 0444 : 0666), NULL,
                     NULL);
    g.attr.mount = &mount;
