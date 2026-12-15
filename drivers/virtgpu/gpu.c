@@ -70,6 +70,7 @@ struct resource {
    uint32_t blob_flags;
    uint64_t size; /* rounded up to g.blob_alignment */
    uint64_t modifier; /* the layout the device was told (0: linear) */
+   bool mapping; /* a thread is mapping it; g.cond tells when it has */
    bool mapped;
    uint64_t bar_off;
    uint32_t map_info;
@@ -88,7 +89,6 @@ struct blob {
 };
 
 struct pending_signal {
-   uint8_t ring;
    uint64_t fence_id;
    uint64_t point;
 };
@@ -109,7 +109,6 @@ struct gpu_ctx {
    unsigned refs;
    uint32_t capset_id;
    uint32_t num_rings;
-   uint64_t ring_done[VIRTGPU_QNX_MAX_RINGS];
 
    struct blob *blobs;
    uint32_t blob_count;
@@ -157,6 +156,10 @@ struct capset {
 #define MAX_FLIPS_PENDING 3
 
 struct scanout {
+   /* A thread is telling the device what to show, or not to: others keep
+    * off all of this until it is done (scanout_lock_locked()).
+    */
+   bool switching;
    /* the context that has the scanout, and the resource shown */
    struct gpu_ctx *owner;
    uint32_t res_id;
@@ -312,18 +315,30 @@ wait_locked(void)
    pthread_cond_wait(&g.cond, &g.lock);
 }
 
-/* Queues r, waiting for room in the queue.  Must hold the lock. */
+/* The descriptors of a request. */
+#define REQ_DESCS 2
+
+/* Waits for room for count requests.  Like everything here that waits, it
+ * releases the lock meanwhile: what was looked up before (blobs, syncs,
+ * scanouts) has to be looked up again after.
+ */
+static void
+wait_room_locked(unsigned count)
+{
+   while (g.ctrlq.num_free < count * REQ_DESCS)
+      wait_locked();
+}
+
+/* Queues r, for which there must be room (wait_room_locked()).  Doesn't
+ * release the lock.
+ */
 static void
 queue_locked(struct req *r)
 {
-   while (g.ctrlq.num_free < 2)
-      wait_locked();
-
-   const struct vq_buf bufs[2] = {
+   const struct vq_buf bufs[REQ_DESCS] = {
       {r->phys, (uint32_t)r->cmd_size},
       {r->phys + r->resp_off, (uint32_t)r->resp_size},
    };
-   /* Cannot fail with two free descriptors. */
    (void)vq_add(&g.ctrlq, bufs, 1, 1, r);
    vq_kick(&g.ctrlq);
 }
@@ -343,7 +358,7 @@ resp_name(uint32_t type)
 }
 
 /* Sends r and waits for the response, which must be of type want.  Must
- * hold the lock.  Returns 0 or an errno value; does not free r.
+ * hold the lock, and releases it meanwhile.  Returns 0 or an errno value; does not free r.
  */
 static int
 exec_locked(struct req *r, uint32_t want)
@@ -351,6 +366,7 @@ exec_locked(struct req *r, uint32_t want)
    const uint32_t type = ((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type;
 
    r->waited = true;
+   wait_room_locked(1);
    queue_locked(r);
    while (!r->done)
       wait_locked();
@@ -367,7 +383,8 @@ exec_locked(struct req *r, uint32_t want)
 /* Sends r without waiting for the response, which should be of type want
  * (else the failure is logged); r is freed once it completes.  For commands
  * whose result later commands, which the device runs in order, find out
- * anyway: creating and destroying resources.  Must hold the lock.
+ * anyway: creating and destroying resources.  Must hold the lock, with room
+ * in the queue, and doesn't release it.
  */
 static void
 send_locked(struct req *r, uint32_t want)
@@ -378,7 +395,8 @@ send_locked(struct req *r, uint32_t want)
 }
 
 /* send_locked() of a command without payload beyond its structure, that
- * gets a response without data.  Returns 0 or ENOMEM.
+ * gets a response without data, once there is room (so it can release the
+ * lock).  Returns 0 or ENOMEM.
  */
 static int
 send_simple_locked(const void *cmd, size_t size)
@@ -387,6 +405,7 @@ send_simple_locked(const void *cmd, size_t size)
    if (!r)
       return ENOMEM;
    memcpy(req_cmd(r), cmd, size);
+   wait_room_locked(1);
    send_locked(r, VIRTIO_GPU_RESP_OK_NODATA);
    return 0;
 }
@@ -407,8 +426,7 @@ exec_simple_locked(const void *cmd, size_t size)
 }
 
 static void ctx_unref_locked(struct gpu_ctx *ctx);
-static void ctx_ring_progress_locked(struct gpu_ctx *ctx, uint8_t ring,
-                                     uint64_t fence_id);
+static void fence_signal_locked(struct gpu_ctx *ctx, uint64_t fence_id);
 
 static void
 complete_locked(struct req *r, uint32_t len)
@@ -419,7 +437,7 @@ complete_locked(struct req *r, uint32_t len)
       if (resp != VIRTIO_GPU_RESP_OK_NODATA)
          log_err("submit on ring %u failed: 0x%x (%s)", r->ring, resp,
                  resp_name(resp));
-      ctx_ring_progress_locked(r->ctx, r->ring, r->fence_id);
+      fence_signal_locked(r->ctx, r->fence_id);
       ctx_unref_locked(r->ctx);
       r->ctx = NULL;
    }
@@ -707,6 +725,11 @@ gpu_init(unsigned instance, uint32_t default_alignment)
       vpci_fail(&g.pci);
       return ret;
    }
+   if (g.ctrlq.size < 4 * REQ_DESCS) {
+      log_err("the control queue is too small (%u)", g.ctrlq.size);
+      vpci_fail(&g.pci);
+      return EINVAL;
+   }
    vpci_driver_ok(&g.pci);
 
    /* blob_alignment exists only with its feature. */
@@ -883,7 +906,8 @@ gpu_ctx_init(struct gpu_ctx *ctx, const struct virtgpu_qnx_context_init *args)
 
    pthread_mutex_lock(&g.lock);
    int ret = EBUSY;
-   if (!ctx->initialized && !ctx->bound) {
+   /* (with an id, it is being initialized by another thread) */
+   if (!ctx->initialized && !ctx->id && !ctx->bound) {
       ret = EAGAIN; /* no ids left */
       for (uint32_t i = 1; i < MAX_CONTEXTS; i++) {
          if (!g.ctx_used[i]) {
@@ -922,23 +946,46 @@ blob_get(struct gpu_ctx *ctx, uint32_t handle)
    return &ctx->blobs[handle - 1];
 }
 
+static void scanout_lock_locked(struct scanout *s);
+static void scanout_unlock_locked(struct scanout *s);
 static void scanout_disable_locked(uint32_t i);
 
 static struct resource *resources;
 
+/* Turns the scanouts off that show the resource: the context's, or anyone's
+ * without one.
+ */
+static void
+resource_hide_locked(uint32_t res_id, const struct gpu_ctx *ctx)
+{
+   for (uint32_t i = 0; i < g.scanout_count; i++) {
+      struct scanout *s = &g.scanouts[i];
+      /* One that is switching may be about to show it. */
+      if (!s->switching && s->res_id != res_id)
+         continue;
+      scanout_lock_locked(s);
+      if (s->res_id == res_id && (!ctx || s->owner == ctx))
+         scanout_disable_locked(i);
+      scanout_unlock_locked(s);
+   }
+}
+
 /* Lets go of a reference to a resource (a blob's, or a file's), and of
- * the resource with the last.
+ * the resource with the last.  Can release the lock.
  */
 static void
 resource_unref_locked(struct resource *res)
 {
    if (--res->refs)
       return;
-   /* No context shows it either, now. */
-   for (uint32_t i = 0; i < g.scanout_count; i++) {
-      if (g.scanouts[i].res_id == res->res_id)
-         scanout_disable_locked(i);
+   /* First, so that no token finds it any more. */
+   for (struct resource **p = &resources; *p; p = &(*p)->next) {
+      if (*p == res) {
+         *p = res->next;
+         break;
+      }
    }
+   resource_hide_locked(res->res_id, NULL);
    if (res->mapped) {
       const struct virtio_gpu_resource_unmap_blob unmap = {
          .hdr = {.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB},
@@ -952,45 +999,39 @@ resource_unref_locked(struct resource *res)
       .resource_id = res->res_id,
    };
    send_simple_locked(&unref, sizeof(unref));
-   for (struct resource **p = &resources; *p; p = &(*p)->next) {
-      if (*p == res) {
-         *p = res->next;
-         break;
-      }
-   }
    free(res);
 }
 
+/* Can release the lock. */
 static void
-blob_destroy_locked(struct gpu_ctx *ctx, struct blob *b)
+blob_destroy_locked(struct gpu_ctx *ctx, struct blob *slot)
 {
-   /* The context's scanouts must not show a resource it lets go of. */
-   for (uint32_t i = 0; i < g.scanout_count; i++) {
-      if (g.scanouts[i].res_id == b->res_id && g.scanouts[i].owner == ctx)
-         scanout_disable_locked(i);
-   }
+   /* The handle goes first: once the lock is released, another thread may
+    * close it too, or make blobs, which can move the context's.
+    */
+   const struct blob b = *slot;
+   memset(slot, 0, sizeof(*slot));
+   slot->shm_fd = -1;
 
-   if (b->shm_fd >= 0) {
+   /* The context's scanouts must not show a resource it lets go of. */
+   resource_hide_locked(b.res_id, ctx);
+
+   if (b.shm_fd >= 0) {
       /* Take the mapping away from the client, so that the range can be
        * reused for someone else.
        */
-      shm_revoke(b->shm_fd, ctx->pid);
-      close(b->shm_fd);
-      b->shm_fd = -1;
+      shm_revoke(b.shm_fd, ctx->pid);
+      close(b.shm_fd);
    }
 
    /* Nothing waits for these: later commands come after them anyway. */
    const struct virtio_gpu_ctx_resource detach = {
       .hdr = {.type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, .ctx_id = ctx->id},
-      .resource_id = b->res_id,
+      .resource_id = b.res_id,
    };
    send_simple_locked(&detach, sizeof(detach));
 
-   if (b->res)
-      resource_unref_locked(b->res);
-
-   memset(b, 0, sizeof(*b));
-   b->shm_fd = -1;
+   resource_unref_locked(b.res);
 }
 
 /* A free handle of the context (its blob, zeroed), or NULL. */
@@ -1021,8 +1062,11 @@ gpu_ctx_destroy(struct gpu_ctx *ctx)
    ctx->dead = true;
 
    for (uint32_t i = 0; i < g.scanout_count; i++) {
-      if (g.scanouts[i].owner == ctx)
+      struct scanout *s = &g.scanouts[i];
+      scanout_lock_locked(s);
+      if (s->owner == ctx)
          scanout_disable_locked(i);
+      scanout_unlock_locked(s);
    }
 
    for (uint32_t i = 0; i < ctx->blob_count; i++) {
@@ -1071,6 +1115,8 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
 
    const uint64_t size = (args->size + g.blob_alignment - 1) &
                          ~(uint64_t)(g.blob_alignment - 1);
+   if (size < args->size)
+      return EINVAL;
 
    /* Venus allocates the memory the blob exports with these commands. */
    struct req *submit = NULL;
@@ -1091,20 +1137,12 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
       cmd->size = args->cmd_size;
    }
 
-   pthread_mutex_lock(&g.lock);
-   int ret = 0;
-   if (!ctx->initialized || ctx->dead)
-      ret = EINVAL;
-
-   uint32_t handle = 0;
-   struct blob *b = NULL;
-   struct resource *res = NULL;
-   if (!ret) {
-      b = blob_alloc_locked(ctx, &handle);
-      res = calloc(1, sizeof(*res));
-      if (!b || !res)
-         ret = ENOMEM;
-   }
+   struct req *create = req_alloc(sizeof(struct virtio_gpu_resource_create_blob),
+                                  sizeof(struct virtio_gpu_ctrl_hdr));
+   struct req *attach = req_alloc(sizeof(struct virtio_gpu_ctx_resource),
+                                  sizeof(struct virtio_gpu_ctrl_hdr));
+   struct resource *res = calloc(1, sizeof(*res));
+   int ret = create && attach && res ? 0 : ENOMEM;
 
    /*
     * The commands go to the device without waiting for it, as with Linux's
@@ -1112,18 +1150,25 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
     * while the client goes on.  The device runs them in order, so later
     * commands find the resource; one that failed shows when it is mapped
     * or shown, which wait for their answers.
+    *
+    * With room for all of them, the lock isn't released from finding a free
+    * handle to using it.
     */
-   struct req *create = NULL, *attach = NULL;
+   pthread_mutex_lock(&g.lock);
    if (!ret) {
-      create = req_alloc(sizeof(struct virtio_gpu_resource_create_blob),
-                         sizeof(struct virtio_gpu_ctrl_hdr));
-      attach = req_alloc(sizeof(struct virtio_gpu_ctx_resource),
-                         sizeof(struct virtio_gpu_ctrl_hdr));
-      if (!create || !attach)
+      wait_room_locked(3);
+      if (!ctx->initialized || ctx->dead)
+         ret = EINVAL;
+   }
+   uint32_t handle = 0;
+   struct blob *b = NULL;
+   if (!ret) {
+      b = blob_alloc_locked(ctx, &handle);
+      if (!b)
          ret = ENOMEM;
    }
-   const uint32_t res_id = g.next_res_id++;
    if (!ret) {
+      const uint32_t res_id = g.next_res_id++;
       *(struct virtio_gpu_resource_create_blob *)req_cmd(create) =
          (struct virtio_gpu_resource_create_blob){
             .hdr = {.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
@@ -1140,19 +1185,12 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
                     .ctx_id = ctx->id},
             .resource_id = res_id,
          };
-      if (submit) {
+      if (submit)
          send_locked(submit, VIRTIO_GPU_RESP_OK_NODATA);
-         submit = NULL;
-      }
       send_locked(create, VIRTIO_GPU_RESP_OK_NODATA);
       send_locked(attach, VIRTIO_GPU_RESP_OK_NODATA);
-      create = attach = NULL;
-   }
-   if (create)
-      req_free(create);
-   if (attach)
-      req_free(attach);
-   if (!ret) {
+      submit = create = attach = NULL;
+
       *res = (struct resource){
          .next = resources,
          .refs = 1,
@@ -1162,27 +1200,29 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
          .size = size,
       };
       resources = res;
-      res = NULL;
       *b = (struct blob){
          .used = true,
-         .res = resources,
+         .res = res,
          .res_id = res_id,
          .blob_mem = args->blob_mem,
          .blob_flags = args->blob_flags,
          .size = size,
          .shm_fd = -1,
       };
+      res = NULL;
       args->handle = handle;
       args->res_id = res_id;
    }
-   free(res);
    pthread_mutex_unlock(&g.lock);
 
+   free(res);
    req_free(submit);
+   req_free(create);
+   req_free(attach);
    log_dbg("ctx %u: blob %u (res %u, flags 0x%x, size %" PRIu64 ", id %" PRIu64
            "): %s",
-           ctx->id, args->handle, res_id, args->blob_flags, size, args->blob_id,
-           ret ? strerror(ret) : "ok");
+           ctx->id, handle, ret ? 0 : args->res_id, args->blob_flags, size,
+           args->blob_id, ret ? strerror(ret) : "ok");
    return ret;
 }
 
@@ -1259,7 +1299,7 @@ gpu_bind(struct gpu_ctx *ctx, const struct virtgpu_qnx_bound *args)
    pthread_mutex_lock(&g.lock);
    struct resource *res = resource_by_token_locked(args->token);
    int ret = 0;
-   if (ctx->initialized || ctx->bound || ctx->dead)
+   if (ctx->initialized || ctx->id || ctx->bound || ctx->dead)
       ret = EBUSY;
    else if (!res)
       ret = ENOENT;
@@ -1293,7 +1333,14 @@ gpu_bound(struct gpu_ctx *ctx, struct virtgpu_qnx_bound *args)
 int
 gpu_import(struct gpu_ctx *ctx, struct virtgpu_qnx_import *args)
 {
+   struct req *attach = req_alloc(sizeof(struct virtio_gpu_ctx_resource),
+                                  sizeof(struct virtio_gpu_ctrl_hdr));
+   if (!attach)
+      return ENOMEM;
+
    pthread_mutex_lock(&g.lock);
+   /* Nothing releases the lock after this. */
+   wait_room_locked(1);
    int ret = 0;
    struct resource *res = resource_by_token_locked(args->token);
    if (!res)
@@ -1302,45 +1349,44 @@ gpu_import(struct gpu_ctx *ctx, struct virtgpu_qnx_import *args)
       ret = EINVAL;
 
    uint32_t handle = 0;
-   struct blob *b = NULL;
    /* A blob of it the context has already. */
-   for (uint32_t i = 0; !ret && i < ctx->blob_count; i++) {
-      if (ctx->blobs[i].used && ctx->blobs[i].res == res) {
-         ret = EEXIST;
-         args->handle = i + 1;
+   for (uint32_t i = 0; !ret && !handle && i < ctx->blob_count; i++) {
+      if (ctx->blobs[i].used && ctx->blobs[i].res == res)
+         handle = i + 1;
+   }
+   if (!ret && !handle) {
+      struct blob *b = blob_alloc_locked(ctx, &handle);
+      if (!b) {
+         ret = ENOMEM;
+      } else {
+         *b = (struct blob){
+            .used = true,
+            .res = res,
+            .res_id = res->res_id,
+            .blob_mem = res->blob_mem,
+            .blob_flags = res->blob_flags,
+            .size = res->size,
+            .shm_fd = -1,
+         };
+         res->refs++;
+         *(struct virtio_gpu_ctx_resource *)req_cmd(attach) =
+            (struct virtio_gpu_ctx_resource){
+               .hdr = {.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+                       .ctx_id = ctx->id},
+               .resource_id = res->res_id,
+            };
+         send_locked(attach, VIRTIO_GPU_RESP_OK_NODATA);
+         attach = NULL;
       }
    }
    if (!ret) {
-      b = blob_alloc_locked(ctx, &handle);
-      if (!b)
-         ret = ENOMEM;
-   }
-   if (!ret) {
-      *b = (struct blob){
-         .used = true,
-         .res = res,
-         .res_id = res->res_id,
-         .blob_mem = res->blob_mem,
-         .blob_flags = res->blob_flags,
-         .size = res->size,
-         .shm_fd = -1,
-      };
-      res->refs++;
-      const struct virtio_gpu_ctx_resource attach = {
-         .hdr = {.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, .ctx_id = ctx->id},
-         .resource_id = res->res_id,
-      };
-      send_simple_locked(&attach, sizeof(attach));
       args->handle = handle;
-   }
-   if (!ret || ret == EEXIST) {
-      const struct blob *have = blob_get(ctx, args->handle);
-      args->res_id = have->res_id;
-      args->blob_flags = have->blob_flags;
-      args->size = have->size;
-      ret = 0;
+      args->res_id = res->res_id;
+      args->blob_flags = res->blob_flags;
+      args->size = res->size;
    }
    pthread_mutex_unlock(&g.lock);
+   req_free(attach);
    log_dbg("ctx %u: import of %" PRIx64 ": %s", ctx->id, args->token,
            ret ? strerror(ret) : "ok");
    return ret;
@@ -1360,13 +1406,25 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
    else if (!shm->present)
       ret = ENOTSUP;
 
-   struct resource *res = b ? b->res : NULL;
-   if (!ret && !res->mapped) {
+   if (ret) {
+      pthread_mutex_unlock(&g.lock);
+      return ret;
+   }
+
+   /* Keep the resource while the device maps it: the blob can be closed
+    * meanwhile.
+    */
+   struct resource *res = b->res;
+   res->refs++;
+   while (res->mapping)
+      wait_locked();
+   if (!res->mapped) {
+      res->mapping = true;
       uint64_t off = 0;
       struct req *r = NULL;
-      if (!bar_alloc_locked(b->size, &off)) {
+      if (!bar_alloc_locked(res->size, &off)) {
          log_err("host visible region exhausted (blob of %" PRIu64 " bytes)",
-                 b->size);
+                 res->size);
          ret = ENOMEM;
       } else {
          r = req_alloc(sizeof(struct virtio_gpu_resource_map_blob),
@@ -1377,12 +1435,12 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
             struct virtio_gpu_resource_map_blob *cmd = req_cmd(r);
             cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
             cmd->hdr.ctx_id = ctx->id;
-            cmd->resource_id = b->res_id;
+            cmd->resource_id = res->res_id;
             cmd->offset = off;
             ret = exec_locked(r, VIRTIO_GPU_RESP_OK_MAP_INFO);
          }
          if (ret) {
-            bar_free_locked(off, b->size);
+            bar_free_locked(off, res->size);
          } else {
             const struct virtio_gpu_resp_map_info *info = req_resp(r);
             res->mapped = true;
@@ -1390,12 +1448,18 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
             res->map_info = info->map_info & VIRTIO_GPU_MAP_CACHE_MASK;
             log_dbg("ctx %u: blob %u (res %u) mapped: offset 0x%" PRIx64
                     ", size 0x%" PRIx64 ", cache %u",
-                    ctx->id, args->handle, b->res_id, off, b->size,
+                    ctx->id, args->handle, res->res_id, off, res->size,
                     res->map_info);
          }
       }
       req_free(r);
+      res->mapping = false;
+      pthread_cond_broadcast(&g.cond);
    }
+
+   b = blob_get(ctx, args->handle);
+   if (!ret && (!b || b->res != res))
+      ret = EINVAL; /* closed meanwhile */
 
    if (!ret && b->shm_fd < 0) {
       /* A revocable shared memory object over the blob's pages of the
@@ -1425,6 +1489,7 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
          args->map_info = res->map_info;
       }
    }
+   resource_unref_locked(res);
    pthread_mutex_unlock(&g.lock);
    return ret;
 }
@@ -1478,6 +1543,7 @@ gpu_sync_destroy(struct gpu_ctx *ctx, uint32_t handle)
    if (s) {
       s->used = false;
       s->pending_count = 0;
+      pthread_cond_broadcast(&g.cond); /* waits for it fail */
    }
    pthread_mutex_unlock(&g.lock);
    return s ? 0 : EINVAL;
@@ -1520,14 +1586,13 @@ gpu_sync_reset(struct gpu_ctx *ctx, uint32_t handle)
    return s ? 0 : EINVAL;
 }
 
+/* Advances the syncs that wait for the fence.  Those of other fences stay,
+ * even of earlier ones on the same ring: each has a completion of its own,
+ * and one that failed completes before the work ahead of it is done.
+ */
 static void
-ctx_ring_progress_locked(struct gpu_ctx *ctx, uint8_t ring, uint64_t fence_id)
+fence_signal_locked(struct gpu_ctx *ctx, uint64_t fence_id)
 {
-   /* Fences on one ring signal in order. */
-   if (fence_id > ctx->ring_done[ring])
-      ctx->ring_done[ring] = fence_id;
-   const uint64_t done = ctx->ring_done[ring];
-
    for (uint32_t i = 0; i < ctx->sync_count; i++) {
       struct sync *s = &ctx->syncs[i];
       if (!s->used)
@@ -1535,12 +1600,10 @@ ctx_ring_progress_locked(struct gpu_ctx *ctx, uint8_t ring, uint64_t fence_id)
       uint32_t kept = 0;
       for (uint32_t j = 0; j < s->pending_count; j++) {
          const struct pending_signal p = s->pending[j];
-         if (p.ring == ring && p.fence_id <= done) {
-            if (p.point > s->value)
-               s->value = p.point;
-         } else {
+         if (p.fence_id != fence_id)
             s->pending[kept++] = p;
-         }
+         else if (p.point > s->value)
+            s->value = p.point;
       }
       s->pending_count = kept;
    }
@@ -1580,27 +1643,15 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
    }
 
    pthread_mutex_lock(&g.lock);
+   /* Nothing releases the lock after this, so that fences enter the queue in
+    * the order of their ids, and the syncs stay.
+    */
+   wait_room_locked(1);
    if (!ctx->initialized || ctx->dead || args->ring_idx >= ctx->num_rings)
       ret = EINVAL;
    for (uint32_t i = 0; !ret && i < args->sync_count; i++) {
       if (!sync_get(ctx, points[i].handle))
          ret = EINVAL;
-   }
-   if (ret) {
-      pthread_mutex_unlock(&g.lock);
-      req_free(r);
-      return ret;
-   }
-
-   /* Wait for room before taking a fence id, so that fences enter the
-    * queue in the order of their ids.
-    */
-   while (g.ctrlq.num_free < 2)
-      wait_locked();
-   if (ctx->dead) {
-      pthread_mutex_unlock(&g.lock);
-      req_free(r);
-      return EINVAL;
    }
 
    const uint64_t fence_id = g.next_fence_id++;
@@ -1614,15 +1665,23 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
    };
    cmd->size = args->cmd_size;
 
-   for (uint32_t i = 0; i < args->sync_count; i++) {
+   uint32_t added = 0;
+   while (!ret && added < args->sync_count) {
       const struct pending_signal p = {
-         .ring = (uint8_t)args->ring_idx,
          .fence_id = fence_id,
-         .point = points[i].value,
+         .point = points[added].value,
       };
-      ret = sync_add_pending_locked(sync_get(ctx, points[i].handle), &p);
-      if (ret)
-         log_err("dropping a sync signal: out of memory");
+      ret = sync_add_pending_locked(sync_get(ctx, points[added].handle), &p);
+      if (!ret)
+         added++;
+   }
+   if (ret) {
+      /* Take back the signals, the last of each sync. */
+      while (added > 0)
+         sync_get(ctx, points[--added].handle)->pending_count--;
+      pthread_mutex_unlock(&g.lock);
+      req_free(r);
+      return ret;
    }
 
    r->fenced = true;
@@ -1732,7 +1791,24 @@ gpu_cancel_wait(rcvid_t rcvid)
 
 /* ----- displays --------------------------------------------------------- */
 
-/* Turns scanout i off; flips waiting for it are done. */
+static void
+scanout_lock_locked(struct scanout *s)
+{
+   while (s->switching)
+      wait_locked();
+   s->switching = true;
+}
+
+static void
+scanout_unlock_locked(struct scanout *s)
+{
+   s->switching = false;
+   pthread_cond_broadcast(&g.cond);
+}
+
+/* Turns scanout i off, whose lock the caller has; flips waiting for it are
+ * done.
+ */
 static void
 scanout_disable_locked(uint32_t i)
 {
@@ -1981,6 +2057,90 @@ flip_blob_locked(struct gpu_ctx *ctx, const struct virtgpu_qnx_flip *args,
    return 0;
 }
 
+/* Shows the part of the resource on the scanout, which is the context's and
+ * whose lock the caller has, and flushes it.
+ */
+static int
+show_resource_locked(struct virtgpu_qnx_flip *args, uint32_t sx, uint32_t sy,
+                     uint32_t sw, uint32_t sh, struct resource *res)
+{
+   struct scanout *s = &g.scanouts[args->scanout];
+
+   /* A fenced flush, whose fence signals once the host has drawn it (where
+    * the host can tell; at once elsewhere).
+    */
+   struct req *r = req_alloc(sizeof(struct virtio_gpu_resource_flush),
+                             sizeof(struct virtio_gpu_ctrl_hdr));
+   if (!r)
+      return ENOMEM;
+
+   /* The resource's layout, before the device shows it. */
+   if (args->modifier != res->modifier) {
+      const struct virtio_gpu_cmd_qemu_resource_modifier cmd = {
+         .hdr = {.type = VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER},
+         .resource_id = res->res_id,
+         .modifier = args->modifier,
+      };
+      const int ret = send_simple_locked(&cmd, sizeof(cmd));
+      if (ret) {
+         req_free(r);
+         return ret;
+      }
+      res->modifier = args->modifier;
+   }
+
+   /* Switch the scanout, if needed; once the device has, it no longer
+    * reads what it showed before.
+    */
+   if (s->res_id != res->res_id || s->format != args->format ||
+       s->width != args->width || s->height != args->height ||
+       s->stride != args->stride || s->offset != args->offset ||
+       s->modifier != args->modifier || s->src_x != sx || s->src_y != sy ||
+       s->src_w != sw || s->src_h != sh) {
+      const struct virtio_gpu_set_scanout_blob cmd = {
+         .hdr = {.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB},
+         .r = {sx, sy, sw, sh},
+         .scanout_id = args->scanout,
+         .resource_id = res->res_id,
+         .width = args->width,
+         .height = args->height,
+         .format = args->format,
+         .strides = {args->stride},
+         .offsets = {args->offset},
+      };
+      const int ret = exec_simple_locked(&cmd, sizeof(cmd));
+      if (ret) {
+         req_free(r);
+         return ret;
+      }
+      s->res_id = res->res_id;
+      s->format = args->format;
+      s->width = args->width;
+      s->height = args->height;
+      s->stride = args->stride;
+      s->offset = args->offset;
+      s->modifier = args->modifier;
+      s->src_x = sx;
+      s->src_y = sy;
+      s->src_w = sw;
+      s->src_h = sh;
+   }
+
+   wait_room_locked(1);
+   struct virtio_gpu_resource_flush *cmd = req_cmd(r);
+   cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+   cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+   cmd->hdr.fence_id = g.next_fence_id++;
+   cmd->r = (struct virtio_gpu_rect){sx, sy, sw, sh};
+   cmd->resource_id = res->res_id;
+   r->flip = true;
+   r->flip_scanout = (uint8_t)args->scanout;
+   r->flip_seq = ++s->flip_seq;
+   args->seq = r->flip_seq;
+   queue_locked(r);
+   return 0;
+}
+
 int
 gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
          const struct virtgpu_qnx_flip_rect *rect, struct gpu_waiter *waiter)
@@ -2020,12 +2180,13 @@ gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
     * draw (or have no window).  The client may be unblocked meanwhile, and
     * may close the blob or the context from another thread.
     */
-   if (s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING) {
+   if (s->switching || s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING) {
       ctx->refs++;
       waiter->cancelled = false;
       waiter->next = g.waiters;
       g.waiters = waiter;
-      while (s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING &&
+      while ((s->switching ||
+              s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING) &&
              s->owner == ctx && !ctx->dead && !waiter->cancelled)
          wait_locked();
       for (struct gpu_waiter **w = &g.waiters; *w; w = &(*w)->next) {
@@ -2047,77 +2208,18 @@ gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
       }
    }
 
-   /* The blob's layout, before the device shows it. */
-   if (args->modifier != b->res->modifier) {
-      const struct virtio_gpu_cmd_qemu_resource_modifier cmd = {
-         .hdr = {.type = VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER},
-         .resource_id = b->res_id,
-         .modifier = args->modifier,
-      };
-      send_simple_locked(&cmd, sizeof(cmd));
-      b->res->modifier = args->modifier;
-   }
-
-   /* Switch the scanout, if needed; once the device has, it no longer
-    * reads what it showed before.
+   /* From here on the scanout is locked, and the resource stays, whatever
+    * other threads do to the blob.
     */
-   if (s->res_id != b->res_id || s->format != args->format ||
-       s->width != args->width || s->height != args->height ||
-       s->stride != args->stride || s->offset != args->offset ||
-       s->modifier != args->modifier || s->src_x != sx || s->src_y != sy ||
-       s->src_w != sw || s->src_h != sh) {
-      const struct virtio_gpu_set_scanout_blob cmd = {
-         .hdr = {.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB},
-         .r = {sx, sy, sw, sh},
-         .scanout_id = args->scanout,
-         .resource_id = b->res_id,
-         .width = args->width,
-         .height = args->height,
-         .format = args->format,
-         .strides = {args->stride},
-         .offsets = {args->offset},
-      };
-      ret = exec_simple_locked(&cmd, sizeof(cmd));
-      if (ret) {
-         pthread_mutex_unlock(&g.lock);
-         return ret;
-      }
-      s->res_id = b->res_id;
-      s->format = args->format;
-      s->width = args->width;
-      s->height = args->height;
-      s->stride = args->stride;
-      s->offset = args->offset;
-      s->modifier = args->modifier;
-      s->src_x = sx;
-      s->src_y = sy;
-      s->src_w = sw;
-      s->src_h = sh;
-   }
-
-   /* A fenced flush, whose fence signals once the host has drawn it (where
-    * the host can tell; at once elsewhere).
-    */
-   struct req *r = req_alloc(sizeof(struct virtio_gpu_resource_flush),
-                             sizeof(struct virtio_gpu_ctrl_hdr));
-   if (!r) {
-      pthread_mutex_unlock(&g.lock);
-      return ENOMEM;
-   }
-   struct virtio_gpu_resource_flush *cmd = req_cmd(r);
-   cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
-   cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
-   cmd->hdr.fence_id = g.next_fence_id++;
-   cmd->r = (struct virtio_gpu_rect){sx, sy, sw, sh};
-   cmd->resource_id = b->res_id;
-   r->flip = true;
-   r->flip_scanout = (uint8_t)args->scanout;
-   r->flip_seq = ++s->flip_seq;
-   args->seq = r->flip_seq;
-   queue_locked(r);
+   struct resource *res = b->res;
+   res->refs++;
+   scanout_lock_locked(s);
+   ret = show_resource_locked(args, sx, sy, sw, sh, res);
+   scanout_unlock_locked(s);
+   resource_unref_locked(res);
 
    pthread_mutex_unlock(&g.lock);
-   return 0;
+   return ret;
 }
 
 void
@@ -2203,10 +2305,13 @@ gpu_release_scanout(struct gpu_ctx *ctx, uint32_t scanout)
       return EINVAL;
    pthread_mutex_lock(&g.lock);
    int ret = 0;
-   if (g.scanouts[scanout].owner == ctx)
+   struct scanout *s = &g.scanouts[scanout];
+   scanout_lock_locked(s);
+   if (s->owner == ctx)
       scanout_disable_locked(scanout);
    else
       ret = EPERM;
+   scanout_unlock_locked(s);
    pthread_mutex_unlock(&g.lock);
    return ret;
 }
