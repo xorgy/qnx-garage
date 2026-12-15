@@ -169,6 +169,7 @@ struct scanout {
     * off all of this until it is done (scanout_lock_locked()).
     */
    bool switching;
+   uint32_t next_res_id; /* what it is switching to, if to a resource */
    /* the context that has the scanout, and the resource shown */
    struct gpu_ctx *owner;
    uint32_t res_id;
@@ -433,7 +434,8 @@ log_failure_locked(uint32_t type, uint32_t resp)
 }
 
 /* Sends r and waits for the response, which must be of type want.  Must
- * hold the lock, and releases it meanwhile.  Returns 0 or an errno value; does not free r.
+ * hold the lock, and releases it meanwhile.  Returns 0 or an errno value;
+ * does not free r.
  */
 static int
 exec_locked(struct req *r, uint32_t want)
@@ -1073,8 +1075,7 @@ resource_hide_locked(uint32_t res_id, const struct gpu_ctx *ctx)
 {
    for (uint32_t i = 0; i < g.scanout_count; i++) {
       struct scanout *s = &g.scanouts[i];
-      /* One that is switching may be about to show it. */
-      if (!s->switching && s->res_id != res_id)
+      if (s->res_id != res_id && s->next_res_id != res_id)
          continue;
       scanout_lock_locked(s);
       if (s->res_id == res_id && (!ctx || s->owner == ctx))
@@ -1185,6 +1186,9 @@ gpu_ctx_destroy(struct gpu_ctx *ctx)
 
    for (uint32_t i = 0; i < g.scanout_count; i++) {
       struct scanout *s = &g.scanouts[i];
+      /* (a dead context gets no scanout any more) */
+      if (s->owner != ctx)
+         continue;
       scanout_lock_locked(s);
       if (s->owner == ctx)
          scanout_disable_locked(i);
@@ -2061,6 +2065,7 @@ static void
 scanout_unlock_locked(struct scanout *s)
 {
    s->switching = false;
+   s->next_res_id = 0;
    pthread_cond_broadcast(&g.cond);
 }
 
@@ -2482,6 +2487,7 @@ gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
    struct resource *res = b->res;
    res->refs++;
    scanout_lock_locked(s);
+   s->next_res_id = res->res_id;
    ret = show_resource_locked(args, sx, sy, sw, sh, res);
    scanout_unlock_locked(s);
    resource_unref_locked(res);
