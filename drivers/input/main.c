@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,9 @@ take_locked(struct vin_dev *d, struct vin_ocb *o, struct vinput_qnx_event *out,
             unsigned max)
 {
    if (d->head - o->pos > RING_SIZE) {
+      log_err_counted("device %u: an open fell behind and lost %llu events",
+                      d->index,
+                      (unsigned long long)(d->head - o->pos - RING_SIZE));
       o->pos = d->head - RING_SIZE;
       o->dropped = true;
    }
@@ -136,7 +140,7 @@ wake_locked(struct vin_dev *d)
 static unsigned
 drain_locked(struct vin_dev *d)
 {
-   unsigned n = 0;
+   unsigned n = 0, returned = 0;
    void *cookie;
    uint32_t len;
    while ((cookie = vq_get_used(&d->eventq, &len))) {
@@ -144,14 +148,17 @@ drain_locked(struct vin_dev *d)
       if (len >= sizeof(struct vinput_qnx_event)) {
          d->ring[d->head++ % RING_SIZE] = d->bufs[i];
          n++;
+      } else {
+         log_err_counted("device %u: an event of %u bytes", d->index, len);
       }
       const struct vq_buf buf = {
          .phys = d->bufs_phys + i * sizeof(struct vinput_qnx_event),
          .len = sizeof(struct vinput_qnx_event),
       };
       vq_add(&d->eventq, &buf, 0, 1, cookie);
+      returned++;
    }
-   if (n)
+   if (returned)
       vq_kick(&d->eventq);
    return n;
 }
@@ -187,6 +194,8 @@ irq_thread(void *arg)
                       NULL);
          if (InterruptWait(0, NULL) != -1)
             interrupted = true;
+         else if (errno != ETIMEDOUT)
+            usleep(1000); /* don't spin, at this priority */
       } else {
          usleep(2000);
       }
@@ -273,7 +282,8 @@ io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *o)
 
    struct vin_dev *d = o->base.attr;
    struct vinput_qnx_event evs[256];
-   size_t max = msg->i.nbytes / sizeof(evs[0]);
+   const size_t nbytes = _IO_READ_GET_NBYTES(msg);
+   size_t max = nbytes / sizeof(evs[0]);
    if (!max)
       return EINVAL;
    if (max > 256)
@@ -287,7 +297,7 @@ io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *o)
          return EBUSY;
       }
       o->rcvid = ctp->rcvid;
-      o->nbytes = msg->i.nbytes;
+      o->nbytes = nbytes;
       log_dbg("device %u: read by rcvid %ld waits", d->index, (long)ctp->rcvid);
       pthread_mutex_unlock(&d->lock);
       return _RESMGR_NOREPLY;
@@ -316,9 +326,9 @@ io_unblock(resmgr_context_t *ctp, io_pulse_t *msg, RESMGR_OCB_T *o)
 {
    (void)msg;
    struct vin_dev *d = o->base.attr;
+   pthread_mutex_lock(&d->lock);
    log_dbg("device %u: unblock rcvid %ld (waiting: %ld)", d->index, (long)ctp->rcvid,
            (long)o->rcvid);
-   pthread_mutex_lock(&d->lock);
    if (o->rcvid == ctp->rcvid) {
       MsgError(o->rcvid, EINTR);
       o->rcvid = -1;
@@ -330,7 +340,13 @@ io_unblock(resmgr_context_t *ctp, io_pulse_t *msg, RESMGR_OCB_T *o)
 static int
 io_close_ocb(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *o)
 {
-   iofunc_notify_remove(ctp, o->notify);
+   /* All of the open's, whoever armed them: it's going.  Under the lock, as
+    * wake_locked() may be going through them.
+    */
+   struct vin_dev *d = o->base.attr;
+   pthread_mutex_lock(&d->lock);
+   iofunc_notify_remove(NULL, o->notify);
+   pthread_mutex_unlock(&d->lock);
    return iofunc_close_ocb_default(ctp, reserved, &o->base);
 }
 
@@ -375,6 +391,11 @@ device_init(struct vin_dev *d, unsigned instance)
       return ret;
    ret = vpci_negotiate(&d->pci, 1ull << VIRTIO_F_VERSION_1,
                         1ull << VIRTIO_F_VERSION_1);
+   if (!ret && (!d->pci.device_cfg ||
+                d->pci.device_cfg_len < sizeof(struct vinput_qnx_config))) {
+      log_err("the device has no configuration");
+      ret = EIO;
+   }
    if (!ret)
       ret = vpci_setup_queue(&d->pci, &d->eventq, 0, EVENTQ_MAX);
    if (!ret) {
@@ -398,6 +419,51 @@ device_init(struct vin_dev *d, unsigned instance)
    vq_kick(&d->eventq);
    pthread_mutex_init(&d->lock, NULL);
    return 0;
+}
+
+/* Resets the devices: they must not write events to memory that is no
+ * longer this process's, so before it exits.  Leaves them locked, for
+ * nothing to touch them after.
+ */
+static void
+stop_devices(void)
+{
+   for (unsigned i = 0; i < device_count; i++) {
+      pthread_mutex_lock(&devices[i]->lock);
+      vpci_reset(&devices[i]->pci);
+   }
+}
+
+/* Waits for a signal to terminate. */
+static void *
+stop_thread(void *arg)
+{
+   const sigset_t *signals = arg;
+   int signal;
+   while (sigwait(signals, &signal))
+      ;
+   log_info("signal %d: resetting the devices", signal);
+   stop_devices();
+   _exit(0);
+}
+
+static int
+start_thread(void *(*func)(void *), void *arg, int priority)
+{
+   pthread_t thread;
+   pthread_attr_t tattr;
+   pthread_attr_init(&tattr);
+   pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
+   if (priority) {
+      const struct sched_param param = {.sched_priority = priority};
+      pthread_attr_setinheritsched(&tattr, PTHREAD_EXPLICIT_SCHED);
+      pthread_attr_setschedparam(&tattr, &param);
+   }
+   const int ret = pthread_create(&thread, &tattr, func, arg);
+   pthread_attr_destroy(&tattr);
+   if (ret)
+      log_err("pthread_create: %s", strerror(ret));
+   return ret;
 }
 
 static void
@@ -478,18 +544,43 @@ main(int argc, char **argv)
    rattr.nparts_max = 4;
    rattr.msg_max_size = 2048;
 
-   for (unsigned i = 0; i < MAX_DEVICES; i++) {
+   /* For stop_thread(), in every thread.  Those ignored (by nohup, say) stay so. */
+   static sigset_t stop_signals;
+   sigemptyset(&stop_signals);
+   sigaddset(&stop_signals, SIGTERM);
+   static const int others[] = {SIGINT, SIGHUP};
+   for (unsigned i = 0; i < 2; i++) {
+      struct sigaction act;
+      if (!sigaction(others[i], NULL, &act) && act.sa_handler != SIG_IGN)
+         sigaddset(&stop_signals, others[i]);
+   }
+   pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+
+   for (unsigned i = 0;; i++) {
+      if (i == MAX_DEVICES) {
+         struct vpci more;
+         if (!vpci_open(&more, VIRTIO_ID_INPUT, i)) {
+            log_err("only the first %u devices are served", MAX_DEVICES);
+            vpci_close(&more);
+         }
+         break;
+      }
       struct vin_dev *d = calloc(1, sizeof(*d));
-      if (!d)
-         return 1;
+      if (!d) {
+         log_err("virtio-input #%u: %s", i, strerror(ENOMEM));
+         break;
+      }
       const int ret = device_init(d, i);
       if (ret) {
          free(d);
-         if (ret != ENODEV && ret != ENOENT)
-            log_err("virtio-input #%u: %s", i, strerror(ret));
-         break;
+         if (ret == ENODEV)
+            break; /* there are no more */
+         /* One that fails, or that another driver has, isn't the last. */
+         log_err("virtio-input #%u: %s", i, strerror(ret));
+         continue;
       }
       d->index = device_count;
+      devices[device_count++] = d;
       iofunc_attr_init(&d->attr, S_IFCHR | 0666, NULL, NULL);
       d->attr.mount = &mount;
 
@@ -500,45 +591,52 @@ main(int argc, char **argv)
       if (resmgr_attach(dpp, &rattr, dev_path, _FTYPE_ANY, 0, &connect_funcs,
                         &io_funcs, &d->attr) == -1) {
          log_err("resmgr_attach(%s): %s", dev_path, strerror(errno));
+         stop_devices();
          return 1;
       }
       log_info("%s: %.*s at %u:%u.%u, irq %d (%s)", dev_path, name.size,
                name.u.string, PCI_BUS(d->pci.bdf), PCI_DEV(d->pci.bdf),
                PCI_FUNC(d->pci.bdf), d->pci.irq,
                d->pci.msix ? "MSI-X" : "legacy");
-      devices[device_count++] = d;
    }
    if (!device_count) {
       log_err("no virtio-input devices");
       return 1;
    }
 
-   for (unsigned i = 0; i < device_count; i++) {
-      pthread_t thread;
-      pthread_attr_t tattr;
-      pthread_attr_init(&tattr);
-      pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
-      const int ret = pthread_create(&thread, &tattr, irq_thread, devices[i]);
-      pthread_attr_destroy(&tattr);
-      if (ret) {
-         log_err("pthread_create: %s", strerror(ret));
-         return 1;
-      }
+   /* Above what may keep the CPUs busy: a device out of buffers for its
+    * events can drop them.
+    */
+   int failed = 0;
+   for (unsigned i = 0; i < device_count && !failed; i++)
+      failed = start_thread(irq_thread, devices[i], 21);
+   if (!failed)
+      failed = start_thread(stop_thread, &stop_signals, 0);
+   if (failed) {
+      stop_devices();
+      return 1;
    }
 
    if (daemonize && procmgr_daemon(EXIT_SUCCESS, PROCMGR_DAEMON_NOCLOSE |
                                                     PROCMGR_DAEMON_NODEVNULL) == -1) {
       log_err("procmgr_daemon: %s", strerror(errno));
+      stop_devices();
       return 1;
    }
 
    dispatch_context_t *ctp = dispatch_context_alloc(dpp);
+   if (!ctp) {
+      log_err("dispatch_context_alloc: %s", strerror(errno));
+      stop_devices();
+      return 1;
+   }
    for (;;) {
       dispatch_context_t *got = dispatch_block(ctp);
       if (!got) {
          if (errno == EINTR)
             continue;
          log_err("dispatch_block: %s", strerror(errno));
+         stop_devices();
          return 1;
       }
       ctp = got;

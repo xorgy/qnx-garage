@@ -13,7 +13,11 @@
  *   gets every event from the time it opened.  Without O_NONBLOCK, read()
  *   blocks until there is one; with it, it fails with EAGAIN.
  * - An open that falls too far behind loses the oldest events, and reads
- *   an event of type 0 (EV_SYN), code 3 (SYN_DROPPED) where they were.
+ *   an event of type 0 (EV_SYN), code 3 (SYN_DROPPED) where they were
+ *   (the device may send one too, if it ran out of buffers).  The events
+ *   after it may start within a report: ignore those up to the next
+ *   EV_SYN, SYN_REPORT.  What was held before (keys, buttons, touches) may
+ *   have been released since, and nothing here says: take it as released.
  * - poll() and select() say when there are events to read.
  * - DCMD_VINPUT_CONFIG reads the device's configuration (its name, which
  *   events it sends, the ranges of its axes).
