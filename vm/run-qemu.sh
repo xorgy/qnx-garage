@@ -137,10 +137,10 @@ if [ "${QNX_INPUT:-1}" != 0 ]; then
   fi
 fi
 # more arguments for QEMU, e.g. "-trace wayland_*"
-read -r -a extra <<<"${QNX_QEMU_ARGS:-}"
-args+=("${extra[@]}")
+read -r -a extra <<<"${QNX_QEMU_ARGS:-}" || true
+args+=("${extra[@]}" -pidfile qemu.pid)
 
 if [ "${QNX_FOREGROUND:-}" ]; then
   exec "$qemu" "${args[@]}"
 fi
-exec "$qemu" "${args[@]}" -daemonize -pidfile qemu.pid
+exec "$qemu" "${args[@]}" -daemonize
