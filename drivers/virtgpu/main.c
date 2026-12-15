@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/neutrino.h>
 #include <sys/procmgr.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 struct vgq_ocb;
@@ -120,8 +121,10 @@ read_points(resmgr_context_t *ctp, io_devctl_t *msg, size_t offset,
    *out = NULL;
    if (!count)
       return 0;
-   if (count > 4096)
+   if (count > 4096) {
+      log_err_counted("refusing %u sync points in a request", count);
       return E2BIG;
+   }
    struct virtgpu_qnx_sync_point *points = malloc(count * sizeof(*points));
    if (!points)
       return ENOMEM;
@@ -353,6 +356,31 @@ io_unblock(resmgr_context_t *ctp, io_pulse_t *msg, RESMGR_OCB_T *ocb)
    return iofunc_unblock_default(ctp, msg, &ocb->base);
 }
 
+/* Each blob a client has mapped takes a file descriptor here, and the
+ * default limit is about a thousand.
+ */
+static void
+raise_fd_limit(void)
+{
+   struct rlimit rl;
+   if (getrlimit(RLIMIT_NOFILE, &rl) == -1) {
+      log_err("getrlimit: %s", strerror(errno));
+      return;
+   }
+   for (rlim_t want = 65536; want > rl.rlim_cur; want /= 2) {
+      const struct rlimit to = {
+         .rlim_cur = want,
+         .rlim_max = want > rl.rlim_max ? want : rl.rlim_max,
+      };
+      if (!setrlimit(RLIMIT_NOFILE, &to)) {
+         rl = to;
+         break;
+      }
+   }
+   log_info("at most %llu file descriptors",
+            (unsigned long long)rl.rlim_cur);
+}
+
 static void
 usage(const char *argv0)
 {
@@ -422,6 +450,8 @@ main(int argc, char **argv)
    if (!getenv("PCI_CAP_MODULE_DIR") && access("/lib/dll/pci", F_OK) &&
        !access("/proc/boot/pci_cap-0x11.so", F_OK))
       setenv("PCI_CAP_MODULE_DIR", "/proc/boot", 0);
+
+   raise_fd_limit();
 
    int ret = gpu_init(instance, (uint32_t)alignment);
    if (ret)

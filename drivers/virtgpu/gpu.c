@@ -25,8 +25,11 @@
 #include "vpci.h"
 
 #define MAX_CAPSETS 16
+#define MAX_CAPSET_SIZE (1u << 20)
 #define MAX_CONTEXTS 1024
 #define CTRLQ_MAX_SIZE 256
+/* The most commands a client may give for the device at once, in bytes. */
+#define MAX_CMD_SIZE (64u << 20)
 
 /* A command to the device: the command (device-readable), then room for
  * the response (device-writable), in one physically contiguous buffer.
@@ -192,6 +195,7 @@ static struct {
 
    uint64_t next_fence_id;
    uint32_t next_res_id;
+   bool res_ids_wrapped;
    uint8_t ctx_used[MAX_CONTEXTS];
 
    /* Free ranges of the host visible region, sorted by offset. */
@@ -222,7 +226,10 @@ struct pool_entry {
    struct pool_entry *next;
    uint64_t phys;
 };
+/* More than this is given back instead. */
+#define POOL_MAX_BYTES ((size_t)32 << 20)
 static struct pool_entry *pool[POOL_CLASSES];
+static size_t pool_bytes;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static unsigned
@@ -240,17 +247,38 @@ req_free(struct req *r)
    if (!r)
       return;
    const unsigned c = pool_class(r->mem_size);
+   bool pooled = false;
    if (c < POOL_CLASSES) {
       struct pool_entry *e = r->mem;
-      e->phys = r->phys;
       pthread_mutex_lock(&pool_lock);
-      e->next = pool[c];
-      pool[c] = e;
+      if (pool_bytes + r->mem_size <= POOL_MAX_BYTES) {
+         e->phys = r->phys;
+         e->next = pool[c];
+         pool[c] = e;
+         pool_bytes += r->mem_size;
+         pooled = true;
+      }
       pthread_mutex_unlock(&pool_lock);
-   } else {
-      dma_free(r->mem, r->mem_size);
    }
+   if (!pooled)
+      dma_free(r->mem, r->mem_size);
    free(r);
+}
+
+/* Gives the free request buffers back to the system. */
+static void
+pool_trim(void)
+{
+   pthread_mutex_lock(&pool_lock);
+   for (unsigned c = 0; c < POOL_CLASSES; c++) {
+      while (pool[c]) {
+         struct pool_entry *e = pool[c];
+         pool[c] = e->next;
+         dma_free(e, (size_t)4096 << c);
+      }
+   }
+   pool_bytes = 0;
+   pthread_mutex_unlock(&pool_lock);
 }
 
 static struct req *
@@ -270,8 +298,10 @@ req_alloc(size_t cmd_size, size_t resp_size)
       r->mem_size = (size_t)4096 << c;
       pthread_mutex_lock(&pool_lock);
       struct pool_entry *e = pool[c];
-      if (e)
+      if (e) {
          pool[c] = e->next;
+         pool_bytes -= r->mem_size;
+      }
       pthread_mutex_unlock(&pool_lock);
       if (e) {
          r->phys = e->phys;
@@ -283,6 +313,12 @@ req_alloc(size_t cmd_size, size_t resp_size)
    if (!r->mem)
       r->mem = dma_alloc(r->mem_size, &r->phys);
    if (!r->mem) {
+      pool_trim();
+      r->mem = dma_alloc(r->mem_size, &r->phys);
+   }
+   if (!r->mem) {
+      log_err_counted("no contiguous memory for a request of %zu bytes",
+                      r->mem_size);
       free(r);
       return NULL;
    }
@@ -359,6 +395,20 @@ resp_name(uint32_t type)
    }
 }
 
+/* Logs a command's failure: for each type of command, the 1st, 2nd, 4th,
+ * 8th... (clients can make some fail as often as they like).
+ */
+static void
+log_failure_locked(uint32_t type, uint32_t resp)
+{
+   static unsigned long counts[64];
+   /* (commands are 0x100 and up, 0x1ff and down, and 0x200 and up) */
+   const unsigned long n = ++counts[(type & 0x1f) | (type >> 4 & 0x20)];
+   if (!(n & (n - 1)))
+      log_err("command 0x%x failed: 0x%x (%s; %lu so far)", type, resp,
+              resp_name(resp), n);
+}
+
 /* Sends r and waits for the response, which must be of type want.  Must
  * hold the lock, and releases it meanwhile.  Returns 0 or an errno value; does not free r.
  */
@@ -378,7 +428,7 @@ exec_locked(struct req *r, uint32_t want)
    if (resp == want)
       return 0;
 
-   log_err("command 0x%x failed: 0x%x (%s)", type, resp, resp_name(resp));
+   log_failure_locked(type, resp);
    return resp == VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY ? ENOMEM : EIO;
 }
 
@@ -437,8 +487,8 @@ complete_locked(struct req *r, uint32_t len)
    if (r->fenced) {
       const uint32_t resp = req_resp_type(r);
       if (resp != VIRTIO_GPU_RESP_OK_NODATA)
-         log_err("submit on ring %u failed: 0x%x (%s)", r->ring, resp,
-                 resp_name(resp));
+         log_err_counted("submit of context %u on ring %u failed: 0x%x (%s)",
+                         r->ctx->id, r->ring, resp, resp_name(resp));
       fence_signal_locked(r->ctx, r->fence_id);
       ctx_unref_locked(r->ctx);
       r->ctx = NULL;
@@ -450,11 +500,9 @@ complete_locked(struct req *r, uint32_t len)
    }
    if (r->want) {
       const uint32_t resp = req_resp_type(r);
-      if (resp != r->want) {
-         log_err("command 0x%x failed: 0x%x (%s)",
-                 ((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type, resp,
-                 resp_name(resp));
-      }
+      if (resp != r->want)
+         log_failure_locked(((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type,
+                            resp);
    }
    if (r->waited)
       r->done = true;
@@ -544,8 +592,10 @@ gpu_irq_thread(void *arg)
                       NULL);
          if (InterruptWait(0, NULL) != -1)
             interrupted = true;
-         else if (errno != ETIMEDOUT && errno != EINTR)
-            log_err("InterruptWait: %s", strerror(errno));
+         else if (errno != ETIMEDOUT && errno != EINTR) {
+            log_err_counted("InterruptWait: %s", strerror(errno));
+            usleep(500);
+         }
       } else {
          usleep(500);
       }
@@ -639,7 +689,8 @@ bar_free_locked(uint64_t off, uint64_t size)
       const uint32_t cap = g.bar_free_cap ? g.bar_free_cap * 2 : 64;
       struct bar_range *ranges = realloc(g.bar_free, cap * sizeof(*ranges));
       if (!ranges) {
-         log_err("lost %" PRIu64 " bytes of the host visible region", size);
+         log_err_counted("lost %" PRIu64 " bytes of the host visible region",
+                         size);
          return;
       }
       g.bar_free = ranges;
@@ -656,7 +707,11 @@ bar_free_locked(uint64_t off, uint64_t size)
 static int
 query_capsets_locked(uint32_t count)
 {
-   for (uint32_t i = 0; i < count && g.capset_count < MAX_CAPSETS; i++) {
+   if (count > MAX_CAPSETS) {
+      log_err("using %u capsets of the device's %u", MAX_CAPSETS, count);
+      count = MAX_CAPSETS;
+   }
+   for (uint32_t i = 0; i < count; i++) {
       struct req *r = req_alloc(sizeof(struct virtio_gpu_get_capset_info),
                                 sizeof(struct virtio_gpu_resp_capset_info));
       if (!r)
@@ -667,6 +722,12 @@ query_capsets_locked(uint32_t count)
       const int ret = exec_locked(r, VIRTIO_GPU_RESP_OK_CAPSET_INFO);
       if (!ret) {
          const struct virtio_gpu_resp_capset_info *info = req_resp(r);
+         if (info->capset_max_size > MAX_CAPSET_SIZE) {
+            log_err("ignoring capset %u: %u bytes", info->capset_id,
+                    info->capset_max_size);
+            req_free(r);
+            continue;
+         }
          g.capsets[g.capset_count++] = (struct capset){
             .id = info->capset_id,
             .max_version = info->capset_max_version,
@@ -919,6 +980,9 @@ gpu_ctx_init(struct gpu_ctx *ctx, const struct virtgpu_qnx_context_init *args)
             break;
          }
       }
+      if (ret)
+         log_err_counted("no context for pid %d: all %u are in use", ctx->pid,
+                         MAX_CONTEXTS - 1);
    }
    if (!ret) {
       cmd.hdr.ctx_id = ctx->id;
@@ -993,8 +1057,14 @@ resource_unref_locked(struct resource *res)
          .hdr = {.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB},
          .resource_id = res->res_id,
       };
+      /* If the device doesn't say it is unmapped, the range may still be in
+       * use: it isn't used again.
+       */
       if (!exec_simple_locked(&unmap, sizeof(unmap)))
          bar_free_locked(res->bar_off, res->size);
+      else
+         log_err_counted("lost %" PRIu64 " bytes of the host visible region",
+                         res->size);
    }
    const struct virtio_gpu_resource_unref unref = {
       .hdr = {.type = VIRTIO_GPU_CMD_RESOURCE_UNREF},
@@ -1094,6 +1164,36 @@ gpu_ctx_destroy(struct gpu_ctx *ctx)
    pthread_mutex_unlock(&g.lock);
 }
 
+/* An id no resource has. */
+static uint32_t
+new_res_id_locked(void)
+{
+   for (;;) {
+      const uint32_t id = g.next_res_id++;
+      if (!g.next_res_id)
+         g.res_ids_wrapped = true;
+      const struct resource *res = NULL;
+      if (g.res_ids_wrapped) {
+         res = resources;
+         while (res && res->res_id != id)
+            res = res->next;
+      }
+      if (id && !res)
+         return id;
+   }
+}
+
+/* Whether a client may give so many bytes of commands. */
+static bool
+cmd_size_ok(const struct gpu_ctx *ctx, uint32_t size)
+{
+   if (size <= MAX_CMD_SIZE)
+      return true;
+   log_err_counted("refusing %u bytes of commands of context %u", size,
+                   ctx->id);
+   return false;
+}
+
 static int
 read_commands(struct req *r, size_t offset, uint32_t size, gpu_read_fn read,
               void *cookie)
@@ -1119,6 +1219,8 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
                          ~(uint64_t)(g.blob_alignment - 1);
    if (size < args->size)
       return EINVAL;
+   if (!cmd_size_ok(ctx, args->cmd_size))
+      return E2BIG;
 
    /* Venus allocates the memory the blob exports with these commands. */
    struct req *submit = NULL;
@@ -1170,7 +1272,7 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
          ret = ENOMEM;
    }
    if (!ret) {
-      const uint32_t res_id = g.next_res_id++;
+      const uint32_t res_id = new_res_id_locked();
       *(struct virtio_gpu_resource_create_blob *)req_cmd(create) =
          (struct virtio_gpu_resource_create_blob){
             .hdr = {.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
@@ -1425,8 +1527,9 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
       uint64_t off = 0;
       struct req *r = NULL;
       if (!bar_alloc_locked(res->size, &off)) {
-         log_err("host visible region exhausted (blob of %" PRIu64 " bytes)",
-                 res->size);
+         log_err_counted("host visible region exhausted (blob of %" PRIu64
+                         " bytes of context %u)",
+                         res->size, ctx->id);
          ret = ENOMEM;
       } else {
          r = req_alloc(sizeof(struct virtio_gpu_resource_map_blob),
@@ -1470,10 +1573,11 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
       int fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
       if (fd < 0) {
          ret = errno;
+         log_err_counted("shm_open: %s", strerror(ret));
       } else if (shm_ctl(fd, SHMCTL_PHYS | SHMCTL_REVOCABLE,
                          shm->phys + res->bar_off, b->size) == -1) {
          ret = errno;
-         log_err("shm_ctl: %s", strerror(ret));
+         log_err_counted("shm_ctl: %s", strerror(ret));
          close(fd);
       } else {
          b->shm_fd = fd;
@@ -1484,7 +1588,7 @@ gpu_map(struct gpu_ctx *ctx, struct virtgpu_qnx_map *args)
       shm_handle_t handle;
       if (shm_create_handle(b->shm_fd, ctx->pid, O_RDWR, &handle, 0) == -1) {
          ret = errno;
-         log_err("shm_create_handle: %s", strerror(ret));
+         log_err_counted("shm_create_handle: %s", strerror(ret));
       } else {
          args->shm_handle = handle;
          args->size = b->size;
@@ -1632,6 +1736,8 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
                const struct virtgpu_qnx_sync_point *points, gpu_read_fn read,
                void *cookie)
 {
+   if (!cmd_size_ok(ctx, args->cmd_size))
+      return E2BIG;
    struct req *r = req_alloc(sizeof(struct virtio_gpu_cmd_submit) +
                                 args->cmd_size,
                              sizeof(struct virtio_gpu_ctrl_hdr));
@@ -1646,9 +1752,11 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
 
    pthread_mutex_lock(&g.lock);
    /* Nothing releases the lock after this, so that fences enter the queue in
-    * the order of their ids, and the syncs stay.
+    * the order of their ids, and the syncs stay.  The last places in the
+    * queue are for commands the device answers without waiting for the GPU:
+    * work of one client doesn't keep others from maps, flips, or cleanup.
     */
-   wait_room_locked(1);
+   wait_room_locked(1 + g.ctrlq.size / REQ_DESCS / 8);
    if (!ctx->initialized || ctx->dead || args->ring_idx >= ctx->num_rings)
       ret = EINVAL;
    for (uint32_t i = 0; !ret && i < args->sync_count; i++) {
@@ -2181,6 +2289,7 @@ show_resource_locked(struct virtgpu_qnx_flip *args, uint32_t sx, uint32_t sy,
    cmd->hdr.fence_id = g.next_fence_id++;
    cmd->r = (struct virtio_gpu_rect){sx, sy, sw, sh};
    cmd->resource_id = res->res_id;
+   r->want = VIRTIO_GPU_RESP_OK_NODATA;
    r->flip = true;
    r->flip_scanout = (uint8_t)args->scanout;
    r->flip_seq = ++s->flip_seq;
