@@ -265,7 +265,7 @@ parse_caps(struct vpci *dev)
    if (!dev->common || !dev->notify_base || !dev->isr) {
       log_err("virtio PCI capabilities incomplete (common %p notify %p isr %p)",
               (void *)dev->common, (void *)dev->notify_base, (void *)dev->isr);
-      return ENODEV;
+      return ENXIO; /* (ENODEV ends a search for more devices) */
    }
    return 0;
 }
@@ -300,6 +300,10 @@ vpci_open(struct vpci *dev, unsigned device_type, unsigned instance)
       log_info("no PCI server; looking for a host bridge in the device tree");
       int r = ecam_open(dev, VIRTIO_PCI_VENDOR,
                         VIRTIO_PCI_MODERN_DEVICE(device_type), instance);
+      /* (or a transitional one, as below) */
+      if (r == ENODEV && transitional_device(device_type))
+         r = ecam_open(dev, VIRTIO_PCI_VENDOR,
+                       transitional_device(device_type), instance);
       if (!r)
          r = parse_caps(dev);
       if (r)
