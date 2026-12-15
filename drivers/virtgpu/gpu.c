@@ -1356,11 +1356,11 @@ gpu_resource_info(struct gpu_ctx *ctx, struct virtgpu_qnx_resource_info *args)
    return b ? 0 : EINVAL;
 }
 
-/* 32 bits no one can guess, for a token. */
-static uint32_t
-random32(void)
+/* 64 bits no one can guess, for a token. */
+static uint64_t
+random64(void)
 {
-   uint32_t v = 0;
+   uint64_t v = 0;
    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
    if (fd >= 0) {
       if (read(fd, &v, sizeof(v)) != sizeof(v))
@@ -1368,24 +1368,13 @@ random32(void)
       close(fd);
    }
    if (!v) {
+      log_err_counted("no random numbers: the token of a blob can be guessed");
       struct timespec t;
       clock_gettime(CLOCK_MONOTONIC, &t);
-      v = (uint32_t)(t.tv_nsec ^ (t.tv_sec << 20) ^ ((uint32_t)getpid() << 8));
+      v = (uint64_t)t.tv_sec << 32 ^ (uint64_t)t.tv_nsec << 8 ^
+          (uint64_t)getpid();
    }
-   return v ? v : 1;
-}
-
-int
-gpu_export(struct gpu_ctx *ctx, struct virtgpu_qnx_export *args)
-{
-   pthread_mutex_lock(&g.lock);
-   const struct blob *b = blob_get(ctx, args->handle);
-   if (b && !b->res->token)
-      b->res->token = (uint64_t)b->res_id << 32 | random32();
-   if (b)
-      args->token = b->res->token;
-   pthread_mutex_unlock(&g.lock);
-   return b ? 0 : EINVAL;
+   return v;
 }
 
 static struct resource *
@@ -1395,6 +1384,26 @@ resource_by_token_locked(uint64_t token)
    while (res && (!token || res->token != token))
       res = res->next;
    return res;
+}
+
+int
+gpu_export(struct gpu_ctx *ctx, struct virtgpu_qnx_export *args)
+{
+   uint64_t token = 0;
+   for (;;) {
+      pthread_mutex_lock(&g.lock);
+      const struct blob *b = blob_get(ctx, args->handle);
+      if (b && !b->res->token && token && !resource_by_token_locked(token))
+         b->res->token = token;
+      if (b)
+         args->token = b->res->token;
+      pthread_mutex_unlock(&g.lock);
+      if (!b)
+         return EINVAL;
+      if (args->token)
+         return 0;
+      token = random64(); /* asks another process: not with the lock */
+   }
 }
 
 int
@@ -2030,11 +2039,13 @@ get_edid_locked(uint32_t scanout, struct virtio_gpu_resp_edid *out)
    return ret;
 }
 
-/* What the host shows from a scanout without copying, into the cache. */
+/* What the host shows from a scanout without copying; nothing, if it
+ * doesn't say.
+ */
 static void
-get_scanout_formats_locked(uint32_t scanout)
+get_scanout_formats_locked(uint32_t scanout,
+                           struct virtgpu_qnx_scanout_formats *out)
 {
-   struct virtgpu_qnx_scanout_formats *out = &g.scanout_formats[scanout];
    out->count = 0;
    struct req *r =
       req_alloc(sizeof(struct virtio_gpu_cmd_qemu_get_scanout_formats),
@@ -2058,104 +2069,115 @@ get_scanout_formats_locked(uint32_t scanout)
    req_free(r);
 }
 
+/* Everything the device says of its displays. */
+struct displays {
+   struct virtgpu_qnx_display_info info;
+   struct virtgpu_qnx_scanout_formats formats[VIRTGPU_QNX_MAX_SCANOUTS];
+};
+
+/* Asks the device about display i. */
+static void
+query_display_locked(uint32_t i, const struct virtio_gpu_display_one *mode,
+                     struct displays *out)
+{
+   struct virtgpu_qnx_display *d = &out->info.displays[i];
+   d->flags = VIRTGPU_QNX_DISPLAY_ENABLED;
+   d->width = mode->r.width;
+   d->height = mode->r.height;
+
+   struct virtio_gpu_resp_edid edid;
+   if (has_feature(VIRTIO_GPU_F_EDID) && !get_edid_locked(i, &edid)) {
+      const size_t size = edid.size < sizeof(edid.edid) ? edid.size
+                                                        : sizeof(edid.edid);
+      if (!edid_parse(edid.edid, size, d))
+         log_err("display %u: invalid EDID", i);
+   }
+   /* The device's idea of the mode wins over the EDID's. */
+   if (!d->mode_count || d->modes[0].width != d->width ||
+       d->modes[0].height != d->height) {
+      if (d->mode_count == VIRTGPU_QNX_MAX_MODES)
+         d->mode_count--;
+      memmove(&d->modes[1], &d->modes[0], d->mode_count * sizeof(d->modes[0]));
+      d->modes[0] = (struct virtgpu_qnx_mode){
+         .width = d->width,
+         .height = d->height,
+         .refresh_mhz = d->refresh_mhz,
+      };
+      d->mode_count++;
+      for (uint32_t m = 1; m < d->mode_count; m++)
+         d->modes[m].flags &= ~VIRTGPU_QNX_MODE_PREFERRED;
+   }
+   d->modes[0].flags |= VIRTGPU_QNX_MODE_PREFERRED;
+   d->refresh_mhz = d->modes[0].refresh_mhz;
+
+   if (has_feature(VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS))
+      get_scanout_formats_locked(i, &out->formats[i]);
+}
+
+/* Brings the cache of what the device says of its displays up to date,
+ * asking it only after a change.
+ */
+static int
+refresh_displays_locked(void)
+{
+   const uint32_t generation = g.display_generation;
+   if (g.display_cache_generation == generation)
+      return 0;
+
+   /* The cache changes all at once, when the device has answered
+    * everything: the lock is released meanwhile.
+    */
+   struct displays *now = calloc(1, sizeof(*now));
+   struct req *r = req_alloc(sizeof(struct virtio_gpu_ctrl_hdr),
+                             sizeof(struct virtio_gpu_resp_display_info));
+   int ret = now && r ? 0 : ENOMEM;
+   if (!ret) {
+      ((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type =
+         VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
+      ret = exec_locked(r, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+   }
+   if (!ret) {
+      const struct virtio_gpu_resp_display_info *di = req_resp(r);
+      now->info.count = g.scanout_count;
+      now->info.generation = generation;
+      for (uint32_t i = 0; i < g.scanout_count; i++) {
+         if (di->pmodes[i].enabled)
+            query_display_locked(i, &di->pmodes[i], now);
+      }
+      g.display_cache = now->info;
+      memcpy(g.scanout_formats, now->formats, sizeof(g.scanout_formats));
+      g.display_cache_generation = generation;
+   }
+   req_free(r);
+   free(now);
+   return ret;
+}
+
 int
 gpu_scanout_formats(struct virtgpu_qnx_scanout_formats *args)
 {
-   if (args->scanout >= g.scanout_count)
-      return EINVAL;
-   /* brings the cache up to date */
-   static struct virtgpu_qnx_display_info info;
-   static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
-   pthread_mutex_lock(&info_lock);
-   int ret = gpu_display_info(&info);
-   pthread_mutex_unlock(&info_lock);
-   if (ret)
-      return ret;
-   pthread_mutex_lock(&g.lock);
    const uint32_t scanout = args->scanout;
-   *args = g.scanout_formats[scanout];
-   args->scanout = scanout;
+   if (scanout >= g.scanout_count)
+      return EINVAL;
+   pthread_mutex_lock(&g.lock);
+   const int ret = refresh_displays_locked();
+   if (!ret) {
+      *args = g.scanout_formats[scanout];
+      args->scanout = scanout;
+   }
    pthread_mutex_unlock(&g.lock);
-   return 0;
+   return ret;
 }
 
 int
 gpu_display_info(struct virtgpu_qnx_display_info *info)
 {
    pthread_mutex_lock(&g.lock);
-
-   /* Ask the device only after a change. */
-   const uint32_t generation = g.display_generation;
-   if (g.display_cache_generation == generation) {
+   const int ret = refresh_displays_locked();
+   if (!ret)
       *info = g.display_cache;
-      pthread_mutex_unlock(&g.lock);
-      return 0;
-   }
-
-   struct req *r = req_alloc(sizeof(struct virtio_gpu_ctrl_hdr),
-                             sizeof(struct virtio_gpu_resp_display_info));
-   int ret = r ? 0 : ENOMEM;
-   if (!ret) {
-      ((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type =
-         VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
-      ret = exec_locked(r, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
-   }
-   if (ret) {
-      req_free(r);
-      pthread_mutex_unlock(&g.lock);
-      return ret;
-   }
-   const struct virtio_gpu_resp_display_info *di = req_resp(r);
-
-   memset(info, 0, sizeof(*info));
-   for (uint32_t i = 0; i < VIRTGPU_QNX_MAX_SCANOUTS; i++)
-      g.scanout_formats[i].count = 0;
-   info->count = g.scanout_count;
-   info->generation = generation;
-   for (uint32_t i = 0; i < g.scanout_count; i++) {
-      struct virtgpu_qnx_display *d = &info->displays[i];
-      if (!di->pmodes[i].enabled)
-         continue;
-      d->flags = VIRTGPU_QNX_DISPLAY_ENABLED;
-      d->width = di->pmodes[i].r.width;
-      d->height = di->pmodes[i].r.height;
-
-      struct virtio_gpu_resp_edid edid;
-      if (has_feature(VIRTIO_GPU_F_EDID) && !get_edid_locked(i, &edid)) {
-         const size_t size = edid.size < sizeof(edid.edid) ? edid.size
-                                                           : sizeof(edid.edid);
-         if (!edid_parse(edid.edid, size, d))
-            log_err("display %u: invalid EDID", i);
-      }
-      /* The device's idea of the mode wins over the EDID's. */
-      if (!d->mode_count || d->modes[0].width != d->width ||
-          d->modes[0].height != d->height) {
-         if (d->mode_count == VIRTGPU_QNX_MAX_MODES)
-            d->mode_count--;
-         memmove(&d->modes[1], &d->modes[0], d->mode_count * sizeof(d->modes[0]));
-         d->modes[0] = (struct virtgpu_qnx_mode){
-            .width = d->width,
-            .height = d->height,
-            .refresh_mhz = d->refresh_mhz,
-         };
-         d->mode_count++;
-         for (uint32_t m = 1; m < d->mode_count; m++)
-            d->modes[m].flags &= ~VIRTGPU_QNX_MODE_PREFERRED;
-      }
-      d->modes[0].flags |= VIRTGPU_QNX_MODE_PREFERRED;
-      d->refresh_mhz = d->modes[0].refresh_mhz;
-
-      if (has_feature(VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS))
-         get_scanout_formats_locked(i);
-      else
-         g.scanout_formats[i].count = 0;
-   }
-   req_free(r);
-
-   g.display_cache = *info;
-   g.display_cache_generation = generation;
    pthread_mutex_unlock(&g.lock);
-   return 0;
+   return ret;
 }
 
 int
