@@ -40,7 +40,6 @@
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define MAX_PORTS VIRTGPU_QNX_MAX_SCANOUTS
-#define MAX_SOURCES 256
 #define MAX_EVENTS 8
 #define MAX_PENDING 16
 
@@ -52,7 +51,11 @@ enum kind { K_DEVICE = 1, K_PORT, K_MODE, K_PIPELINE, K_SOURCE, K_EVENT };
 
 struct source {
    bool used;
-   win_image_t *img;
+   const win_image_t *img; /* Screen's, until it destroys the source */
+   /* what of it flips need: Screen can have destroyed a source bound */
+   int width, height, format, stride;
+   uint32_t offset;
+   uint64_t modifier;
    uint64_t token;
    uint32_t handle; /* the connection's blob */
    unsigned refs;   /* the handle's, and bindings' */
@@ -112,7 +115,8 @@ static struct {
    unsigned count; /* scanouts */
    struct port ports[MAX_PORTS];
    struct pipeline pipelines[MAX_PORTS];
-   struct source sources[MAX_SOURCES];
+   struct source *sources; /* as many as were in use at once, at most */
+   int source_count;
    struct event events[MAX_EVENTS];
 } dev = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
@@ -149,6 +153,8 @@ refresh_ports_locked(void)
       struct port *p = &dev.ports[i];
       const bool was = p->display.flags & VIRTGPU_QNX_DISPLAY_ENABLED;
       p->display = info->displays[i];
+      if (p->display.mode_count > VIRTGPU_QNX_MAX_MODES)
+         p->display.mode_count = VIRTGPU_QNX_MAX_MODES;
       if (changed && was != !!(p->display.flags & VIRTGPU_QNX_DISPLAY_ENABLED)) {
          /* a mode set for what was there doesn't hold now */
          p->mode = -1;
@@ -283,7 +289,7 @@ wfdDestroyDevice(WFDDevice device)
          devctl(vgs_fd(), DCMD_VIRTGPU_RELEASE_SCANOUT, &h, sizeof(h), NULL);
       }
    }
-   for (int s = 0; s < MAX_SOURCES; s++) {
+   for (int s = 0; s < dev.source_count; s++) {
       if (dev.sources[s].used) {
          dev.sources[s].refs = 1;
          release_source_locked(s);
@@ -483,6 +489,26 @@ wfdDeviceEventFilter(WFDDevice device, WFDEvent event, const WFDEventType *filte
    pthread_mutex_unlock(&dev.lock);
 }
 
+/* Queues an event to be taken.  With too many waiting already (nothing takes
+ * them), it replaces the display's last: how the display is now matters most.
+ */
+static void
+queue_event(struct event *e, struct pending_event ev)
+{
+   if (e->pending_count < MAX_PENDING) {
+      e->pending[e->pending_count++] = ev;
+      return;
+   }
+   for (unsigned i = MAX_PENDING; i-- > 0;) {
+      if (e->pending[i].port_id == ev.port_id) {
+         e->pending[i] = ev;
+         return;
+      }
+   }
+   vgs_log_some("display %d's attach event is dropped: %d wait to be taken", ev.port_id - 1,
+                MAX_PENDING);
+}
+
 /* Queues what the displays changing means to events.  Must hold the lock. */
 static void
 display_events_locked(void)
@@ -507,13 +533,13 @@ display_events_locked(void)
       struct event *e = &dev.events[ei];
       if (!e->used || e->filtered[WFD_EVENT_PORT_ATTACH_DETACH - WFD_EVENT_INVALID])
          continue;
-      for (unsigned i = 0; i < dev.count && e->pending_count < MAX_PENDING; i++) {
+      for (unsigned i = 0; i < dev.count; i++) {
          /* (detached, or attached) */
-         e->pending[e->pending_count++] = (struct pending_event){
+         queue_event(e, (struct pending_event){
             .type = WFD_EVENT_PORT_ATTACH_DETACH,
             .port_id = (WFDint)i + 1,
             .attached = port_attached(&dev.ports[i]) ? WFD_TRUE : WFD_FALSE,
-         };
+         });
       }
    }
 }
@@ -558,7 +584,13 @@ wfdDeviceEventWait(WFDDevice device, WFDEvent event, WFDtime timeout)
       if (timeout != (WFDtime)WFD_FOREVER && timeout - waited < slice)
          slice = timeout - waited;
       struct virtgpu_qnx_wait_display wait = {.generation = generation, .timeout_ns = slice};
-      devctl(vgs_fd(), DCMD_VIRTGPU_WAIT_DISPLAY, &wait, sizeof(wait), NULL);
+      const int err = devctl(vgs_fd(), DCMD_VIRTGPU_WAIT_DISPLAY, &wait, sizeof(wait), NULL);
+      if (err && err != ETIMEDOUT && err != EINTR) {
+         /* (devg-virtgpu is gone: at once, each time) */
+         vgs_log_some("waiting for the displays to change: %s", strerror(err));
+         const struct timespec t = {0, (long)slice};
+         nanosleep(&t, NULL);
+      }
    }
 }
 
@@ -885,8 +917,12 @@ wfdSetPortAttribi(WFDDevice device, WFDPort port, WFDPortConfigAttrib attrib, WF
          if (value == WFD_POWER_MODE_OFF) {
             struct virtgpu_qnx_handle h = {.handle = (uint32_t)INDEX(port)};
             devctl(vgs_fd(), DCMD_VIRTGPU_RELEASE_SCANOUT, &h, sizeof(h), NULL);
-            if (p->pipeline >= 0)
-               dev.pipelines[p->pipeline].current = -1;
+            if (p->pipeline >= 0) {
+               struct pipeline *pl = &dev.pipelines[p->pipeline];
+               if (pl->current >= 0)
+                  release_source_locked(pl->current);
+               pl->current = -1;
+            }
          }
          break;
       case WFD_PORT_FILL_PORT_AREA:
@@ -984,7 +1020,7 @@ wfdGetDisplayData(WFDDevice device, WFDPort port, WFDDisplayDataFormat format, W
    struct virtgpu_qnx_get_edid edid = {.scanout = (uint32_t)INDEX(port)};
    if (devctl(vgs_fd(), DCMD_VIRTGPU_GET_EDID, &edid, sizeof(edid), NULL))
       return 0;
-   WFDint n = (WFDint)edid.size;
+   WFDint n = edid.size < sizeof(edid.edid) ? (WFDint)edid.size : (WFDint)sizeof(edid.edid);
    if (data) {
       if (n > count)
          n = count;
@@ -1309,6 +1345,25 @@ image_token(const win_image_t *img)
    return token;
 }
 
+/* A source to use (-1: no memory for more).  Must hold the lock. */
+static int
+free_source_locked(void)
+{
+   for (int s = 0; s < dev.source_count; s++) {
+      if (!dev.sources[s].used)
+         return s;
+   }
+   const int count = dev.source_count ? dev.source_count * 2 : 64;
+   struct source *p = realloc(dev.sources, (size_t)count * sizeof(*p));
+   if (!p)
+      return -1;
+   memset(p + dev.source_count, 0, (size_t)(count - dev.source_count) * sizeof(*p));
+   const int s = dev.source_count;
+   dev.sources = p;
+   dev.source_count = count;
+   return s;
+}
+
 /* Must hold the lock. */
 static void
 release_source_locked(int s)
@@ -1324,7 +1379,7 @@ WFD_API_CALL WFDSource WFD_APIENTRY
 wfdCreateSourceFromImage(WFDDevice device, WFDPipeline pipeline, WFDEGLImage image, const WFDint *attribs)
 {
    vgs_trace("%s", __func__);
-   win_image_t *img = image;
+   const win_image_t *img = image;
    const uint64_t token = img ? image_token(img) : 0;
    const uint32_t fourcc = img ? vgs_fourcc(img->format) : 0;
    pthread_mutex_lock(&dev.lock);
@@ -1341,17 +1396,29 @@ wfdCreateSourceFromImage(WFDDevice device, WFDPipeline pipeline, WFDEGLImage ima
       vgs_trace("not a source: format %d, token %016" PRIx64, img ? img->format : -1, token);
       set_error(WFD_ERROR_NOT_SUPPORTED);
    } else {
-      int s = 0;
-      while (s < MAX_SOURCES && dev.sources[s].used)
-         s++;
+      const int s = free_source_locked();
       uint32_t handle;
-      if (s == MAX_SOURCES) {
+      int err;
+      if (s < 0) {
+         vgs_log_some("no memory for a source");
          set_error(WFD_ERROR_OUT_OF_MEMORY);
-      } else if (vgs_blob_get(token, &handle)) {
+      } else if ((err = vgs_blob_get(token, &handle))) {
+         vgs_log_some("importing a source's blob: %s", strerror(err));
          set_error(WFD_ERROR_ILLEGAL_ARGUMENT);
       } else {
-         dev.sources[s] = (struct source){.used = true, .img = img, .token = token,
-                                          .handle = handle, .refs = 1};
+         dev.sources[s] = (struct source){
+            .used = true,
+            .img = img,
+            .width = img->width,
+            .height = img->height,
+            .format = img->format,
+            .stride = img->strides[0],
+            .offset = (uint32_t)img->offset,
+            .modifier = img->modifier,
+            .token = token,
+            .handle = handle,
+            .refs = 1,
+         };
          h = HANDLE(K_SOURCE, s);
       }
    }
@@ -1375,7 +1442,7 @@ wfdDestroySource(WFDDevice device, WFDSource source)
    vgs_trace("%s", __func__);
    pthread_mutex_lock(&dev.lock);
    const int s = INDEX(source);
-   if (KIND(source) != K_SOURCE || s < 0 || s >= MAX_SOURCES || !dev.sources[s].used ||
+   if (KIND(source) != K_SOURCE || s < 0 || s >= dev.source_count || !dev.sources[s].used ||
        dev.sources[s].destroyed) {
       set_error(WFD_ERROR_BAD_HANDLE);
    } else {
@@ -1416,7 +1483,7 @@ wfdBindSourceToPipeline(WFDDevice device, WFDPipeline pipeline, WFDSource source
    pthread_mutex_lock(&dev.lock);
    struct pipeline *pl = get_pipeline(pipeline);
    const int s = source ? INDEX(source) : -1;
-   if (pl && source && (KIND(source) != K_SOURCE || s < 0 || s >= MAX_SOURCES ||
+   if (pl && source && (KIND(source) != K_SOURCE || s < 0 || s >= dev.source_count ||
                         !dev.sources[s].used || dev.sources[s].destroyed)) {
       set_error(WFD_ERROR_BAD_HANDLE);
    } else if (pl) {
@@ -1476,22 +1543,21 @@ commit_pipeline_locked(int i)
    }
 
    const struct source *src = &dev.sources[pl->pending];
-   const win_image_t *img = src->img;
    /* The source rectangle (all of it, if unset). */
    int x = pl->source_rect[0], y = pl->source_rect[1];
    int w = pl->source_rect[2], h = pl->source_rect[3];
    if (w <= 0 || h <= 0) {
       x = y = 0;
-      w = img->width;
-      h = img->height;
+      w = src->width;
+      h = src->height;
    }
    /* The whole image, and the part of it shown (the host's GPU drivers can
     * refuse a part of it described as an image of its own).
     */
-   if (x < 0 || y < 0 || x + w > img->width || y + h > img->height) {
+   if (x < 0 || y < 0 || w > src->width - x || h > src->height - y) {
       x = y = 0;
-      w = img->width;
-      h = img->height;
+      w = src->width;
+      h = src->height;
    }
    /* Only as much as the host's window has room for, from the top left:
     * Screen's display keeps its size (the largest the host's window can
@@ -1513,12 +1579,12 @@ commit_pipeline_locked(int i)
       .flip = {
          .scanout = (uint32_t)pl->port,
          .handle = src->handle,
-         .format = virtio_format(vgs_fourcc(img->format)),
-         .width = (uint32_t)img->width,
-         .height = (uint32_t)img->height,
-         .stride = (uint32_t)img->strides[0],
-         .offset = (uint32_t)img->offset,
-         .modifier = img->modifier,
+         .format = virtio_format(vgs_fourcc(src->format)),
+         .width = (uint32_t)src->width,
+         .height = (uint32_t)src->height,
+         .stride = (uint32_t)src->stride,
+         .offset = src->offset,
+         .modifier = src->modifier,
       },
       .src_x = (uint32_t)x,
       .src_y = (uint32_t)y,
@@ -1527,12 +1593,11 @@ commit_pipeline_locked(int i)
    };
    struct virtgpu_qnx_flip *const flip_args = &flip_rect.flip;
    const int ret = devctl(vgs_fd(), DCMD_VIRTGPU_FLIP_RECT, &flip_rect, sizeof(flip_rect), NULL);
-   vgs_trace("  display %d shows source %d (%dx%d of %d bytes, stride %d, (%d,%d %dx%d) of it, "
-             "usage 0x%x, blob %u)%s: %s", pl->port, pl->pending, img->width, img->height,
-             img->size, img->strides[0], x, y, w, h, img->usage, src->handle,
+   vgs_trace("  display %d shows source %d (%dx%d, stride %d, (%d,%d %dx%d) of it, blob %u)%s: %s",
+             pl->port, pl->pending, src->width, src->height, src->stride, x, y, w, h, src->handle,
              pl->transition == WFD_TRANSITION_AT_VSYNC ? " at vsync" : "", ret ? strerror(ret) : "ok");
    if (ret) {
-      vgs_log("flip on display %d: %s", pl->port, strerror(ret));
+      vgs_log_some("flip on display %d: %s", pl->port, strerror(ret));
       set_error(WFD_ERROR_ILLEGAL_ARGUMENT);
       release_source_locked(pl->pending);
       pl->pending = -1;
@@ -1561,6 +1626,8 @@ wait_flip(int port, uint64_t seq)
                                         .timeout_ns = 100000000ull};
    const uint64_t start = now_ns();
    const int ret = devctl(vgs_fd(), DCMD_VIRTGPU_WAIT_FLIP, &wait, sizeof(wait), NULL);
+   if (ret)
+      vgs_log_some("waiting for display %d to show a flip: %s", port, strerror(ret));
    if (vgs_stats) {
       static uint64_t count, total, quick, prev;
       const uint64_t t = now_ns();
@@ -1616,7 +1683,7 @@ wfdWaitForVSyncQNX(WFDDevice device, WFDPort port)
    }
    const uint64_t seq = p->seq;
    const struct virtgpu_qnx_mode *m = port_mode(p);
-   const uint32_t refresh = m && m->refresh_mhz ? m->refresh_mhz : 60000;
+   const uint32_t refresh = m && m->refresh_mhz >= 1000 ? m->refresh_mhz : 60000;
    pthread_mutex_unlock(&dev.lock);
 
    /* The last flip's showing, if it's still to come; else the host shows
@@ -1699,14 +1766,15 @@ wfdReadPixelsFromSourceQNX(WFDDevice device, WFDSource source, WFDint x, WFDint 
    vgs_trace("%s", __func__);
    pthread_mutex_lock(&dev.lock);
    const int s = INDEX(source);
-   const win_image_t *img = KIND(source) == K_SOURCE && s >= 0 && s < MAX_SOURCES &&
-                                  dev.sources[s].used ? dev.sources[s].img : NULL;
+   const bool ok = KIND(source) == K_SOURCE && s >= 0 && s < dev.source_count &&
+                   dev.sources[s].used && !dev.sources[s].destroyed;
+   const win_image_t *img = ok ? dev.sources[s].img : NULL;
    pthread_mutex_unlock(&dev.lock);
    if (!img)
       return WFD_ERROR_BAD_HANDLE;
    const unsigned bpp = vgs_bpp(img->format);
    if (img->modifier || format != img->format || !img->vaddr || x < 0 || y < 0 ||
-       x + width > img->width || y + height > img->height)
+       width > img->width - x || height > img->height - y)
       return WFD_ERROR_NOT_SUPPORTED;
    for (WFDint row = 0; row < height; row++)
       memcpy((uint8_t *)data + (size_t)row * width * bpp,
