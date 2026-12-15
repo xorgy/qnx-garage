@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:17 -0500
+Subject: [PATCH] vulkan/wsi: do not reuse images still in use on QNX
+
+In mailbox mode, an image that a newer present replaced became free while
+the GPU could still be rendering it or blitting from it.  An acquire then
+returned it with its semaphore signaled, and the application rendered
+over it.  Free it once its fence has signaled.
+
+Destroying a swapchain waited, without bound, for the fence of every
+image, though a fence stays unsignaled for good when the submission of a
+present fails, and there are no fences yet if their array could not be
+allocated.  Now that no other image can be busy, wait only for those that
+were presented and not shown, including the ones presented to a swapchain
+that had failed.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+index 2cfd22a310b..73e89c61f48 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_display.c
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -820,7 +820,7 @@ wsi_qnx_surface_get_present_rectangles(VkIcdSurfaceBase *icd_surface,
+ enum wsi_qnx_image_state {
+    WSI_QNX_IMAGE_IDLE,      /* the application may acquire it */
+    WSI_QNX_IMAGE_ACQUIRED,  /* the application has it */
+-   WSI_QNX_IMAGE_QUEUED,    /* presented, waiting to be flipped */
++   WSI_QNX_IMAGE_QUEUED,    /* presented: the GPU may still be at it */
+    WSI_QNX_IMAGE_DISPLAYED, /* the device shows it */
+ };
+ 
+@@ -1031,6 +1031,9 @@ wsi_qnx_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       u_cnd_monotonic_broadcast(&chain->cond);
+       if (chain->suboptimal)
+          result = VK_SUBOPTIMAL_KHR;
++   } else {
++      /* not to be shown, but its blit was submitted */
++      chain->images[image_index].state = WSI_QNX_IMAGE_QUEUED;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;
+@@ -1242,17 +1245,18 @@ wsi_qnx_present_thread(void *data)
+       if (chain->stop)
+          break;
+ 
+-      /* FIFO shows every image in turn; mailbox only the newest, and the
+-       * ones it replaces are free again.
+-       */
++      /* FIFO shows every image in turn; mailbox only the newest. */
++      uint32_t replaced[WSI_QNX_MAX_IMAGES];
++      VkFence replaced_fences[WSI_QNX_MAX_IMAGES];
++      uint32_t replaced_count = 0;
+       if (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+          while (chain->queue_count > 1) {
+-            chain->images[chain->queue[chain->queue_head]].state =
+-               WSI_QNX_IMAGE_IDLE;
++            const uint32_t r = chain->queue[chain->queue_head];
++            replaced[replaced_count] = r;
++            replaced_fences[replaced_count++] = chain->base.fences[r];
+             chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
+             chain->queue_count--;
+          }
+-         u_cnd_monotonic_broadcast(&chain->cond);
+       }
+       const uint32_t index = chain->queue[chain->queue_head];
+       chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
+@@ -1260,6 +1264,19 @@ wsi_qnx_present_thread(void *data)
+       struct wsi_qnx_image *image = &chain->images[index];
+       mtx_unlock(&chain->mutex);
+ 
++      /* Those replaced are free again once their blits are done: the
++       * application may render to an image as soon as it has acquired it.
++       */
++      if (replaced_count) {
++         chain->base.wsi->WaitForFences(chain->base.device, replaced_count,
++                                        replaced_fences, VK_TRUE, UINT64_MAX);
++         mtx_lock(&chain->mutex);
++         for (uint32_t i = 0; i < replaced_count; i++)
++            chain->images[replaced[i]].state = WSI_QNX_IMAGE_IDLE;
++         u_cnd_monotonic_broadcast(&chain->cond);
++         mtx_unlock(&chain->mutex);
++      }
++
+       /* The blit to the scanout buffer must be done. */
+       VkResult result =
+          chain->base.wsi->WaitForFences(chain->base.device, 1,
+@@ -1422,9 +1439,12 @@ wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+       thrd_join(chain->thread, NULL);
+    }
+ 
+-   /* Blits may still be in flight. */
++   /* Blits of images not flipped may still be in flight.  (Other fences are
++    * signaled, or never will be: a present whose submission failed leaves
++    * one reset.)
++    */
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+-      if (chain->base.fences[i] != VK_NULL_HANDLE) {
++      if (chain->images[i].state == WSI_QNX_IMAGE_QUEUED) {
+          chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                         &chain->base.fences[i], VK_TRUE,
+                                         UINT64_MAX);
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index cd1220f388f..8acde70f51a 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -419,7 +419,7 @@ enum wsi_screen_image_state {
+    WSI_SCREEN_IMAGE_SCREEN,   /* Screen has it (posted, or not given yet) */
+    WSI_SCREEN_IMAGE_FREE,     /* the application may acquire it */
+    WSI_SCREEN_IMAGE_ACQUIRED, /* the application has it */
+-   WSI_SCREEN_IMAGE_QUEUED,   /* presented, to be posted */
++   WSI_SCREEN_IMAGE_QUEUED,   /* presented: the GPU may still be at it */
+ };
+ 
+ struct wsi_screen_image {
+@@ -643,6 +643,9 @@ wsi_screen_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       u_cnd_monotonic_broadcast(&chain->cond);
+       if (chain->suboptimal)
+          result = VK_SUBOPTIMAL_KHR;
++   } else {
++      /* not to be posted, but its rendering was submitted */
++      image->state = WSI_SCREEN_IMAGE_QUEUED;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;
+@@ -702,16 +705,17 @@ wsi_screen_present_thread(void *data)
+       if (!chain->queue_count)
+          break; /* stopped, with nothing left to post */
+ 
++      uint32_t replaced[WSI_SCREEN_MAX_IMAGES];
++      VkFence replaced_fences[WSI_SCREEN_MAX_IMAGES];
++      uint32_t replaced_count = 0;
+       if (mailbox) {
+          while (chain->queue_count > 1) {
+-            struct wsi_screen_image *replaced =
+-               &chain->images[chain->queue[chain->queue_head]];
+-            replaced->state = WSI_SCREEN_IMAGE_FREE;
+-            replaced->free_seq = ++chain->free_seq;
++            const uint32_t r = chain->queue[chain->queue_head];
++            replaced[replaced_count] = r;
++            replaced_fences[replaced_count++] = chain->base.fences[r];
+             chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
+             chain->queue_count--;
+          }
+-         u_cnd_monotonic_broadcast(&chain->cond);
+       }
+ 
+       const uint32_t index = chain->queue[chain->queue_head];
+@@ -720,6 +724,22 @@ wsi_screen_present_thread(void *data)
+       struct wsi_screen_image *image = &chain->images[index];
+       mtx_unlock(&chain->mutex);
+ 
++      /* Those replaced are free again once their rendering is done: the
++       * application may render to an image as soon as it has acquired it.
++       */
++      if (replaced_count) {
++         chain->base.wsi->WaitForFences(chain->base.device, replaced_count,
++                                        replaced_fences, VK_TRUE, UINT64_MAX);
++         mtx_lock(&chain->mutex);
++         for (uint32_t i = 0; i < replaced_count; i++) {
++            struct wsi_screen_image *r = &chain->images[replaced[i]];
++            r->state = WSI_SCREEN_IMAGE_FREE;
++            r->free_seq = ++chain->free_seq;
++         }
++         u_cnd_monotonic_broadcast(&chain->cond);
++         mtx_unlock(&chain->mutex);
++      }
++
+       /* The image's rendering (and release to the display) must be done:
+        * Screen may show it at once.
+        */
+@@ -914,9 +934,12 @@ wsi_screen_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ 
+    wsi_screen_swapchain_stop(chain, VK_ERROR_OUT_OF_DATE_KHR, false);
+ 
+-   /* Presents' command buffers may still be in flight. */
++   /* The rendering of images not posted may still be in flight.  (Other
++    * fences are signaled, or never will be: a present whose submission
++    * failed leaves one reset.)
++    */
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+-      if (chain->base.fences && chain->base.fences[i] != VK_NULL_HANDLE)
++      if (chain->images[i].state == WSI_SCREEN_IMAGE_QUEUED)
+          chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                         &chain->base.fences[i], VK_TRUE,
+                                         UINT64_MAX);

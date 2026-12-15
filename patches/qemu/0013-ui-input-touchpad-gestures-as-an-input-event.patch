@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 16:41:53 -0500
+Subject: [PATCH] ui/input: touchpad gestures, as an input event
+
+What window systems report of fingers on a touchpad: two-finger scrolls
+(how far the fingers moved, in the console's pixels) and pinches (their
+centre's motion, spread and turn), as Wayland's pointer axis (with a
+finger source) and pointer-gestures pinch events have them.  QMP's
+input-send-event sends them too, and record/replay saves them.
+qemu_input_takes_gestures() says whether a device takes them, so that a
+UI can fall back to wheel clicks.
+
+diff --git a/include/ui/input.h b/include/ui/input.h
+index a1560cac0f..a8bc1c7232 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -9,6 +9,7 @@
+ #define INPUT_EVENT_MASK_REL   (1<<INPUT_EVENT_KIND_REL)
+ #define INPUT_EVENT_MASK_ABS   (1<<INPUT_EVENT_KIND_ABS)
+ #define INPUT_EVENT_MASK_MTT   (1<<INPUT_EVENT_KIND_MTT)
++#define INPUT_EVENT_MASK_GESTURE (1 << INPUT_EVENT_KIND_GESTURE)
+ 
+ #define INPUT_EVENT_ABS_MIN    0x0000
+ #define INPUT_EVENT_ABS_MAX    0x7FFF
+@@ -31,6 +32,7 @@ typedef struct QemuInputEvent {
+         InputMoveEvent rel;
+         InputMoveEvent abs;
+         InputMultiTouchEvent mtt;
++        InputGestureEvent gesture;
+     };
+ } QemuInputEvent;
+ 
+@@ -74,6 +76,11 @@ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+                                uint32_t button_old, uint32_t button_new);
+ 
+ bool qemu_input_is_absolute(const QemuConsole *con);
++/* Whether a device takes touchpad gestures (else send them as wheels). */
++bool qemu_input_takes_gestures(const QemuConsole *con);
++void qemu_input_queue_gesture(QemuConsole *src, InputGestureType type,
++                              double dx, double dy, double scale,
++                              double rotation);
+ int qemu_input_scale_axis(int value,
+                           int min_in, int max_in,
+                           int min_out, int max_out);
+diff --git a/qapi/ui.json b/qapi/ui.json
+index 9e3e80a3d7..80b9b82afd 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1120,6 +1120,54 @@
+               'axis'       : 'InputAxis',
+               'value'      : 'int' } }
+ 
++##
++# @InputGestureType:
++#     The kind of a touchpad gesture event.
++#
++# @scroll: fingers moved together (two-finger scrolling), by @dx, @dy.
++#
++# @scroll-end: the scrolling fingers were lifted.
++#
++# @pinch-begin: fingers began a pinch.
++#
++# @pinch-update: the pinch's centre moved by @dx, @dy, its fingers'
++#     spread is @scale times what it began at, and it turned by
++#     @rotation more.
++#
++# @pinch-end: the pinching fingers were lifted.
++#
++# Since: 11.2
++##
++{ 'enum'  : 'InputGestureType',
++  'data'  : [ 'scroll', 'scroll-end', 'pinch-begin', 'pinch-update',
++              'pinch-end' ] }
++
++##
++# @InputGestureEvent:
++#     Touchpad gesture input event, as a host's window system reports
++#     what fingers do on a touchpad.
++#
++# @type: The kind of gesture event.
++#
++# @dx: How far the fingers moved across, in pixels of the console
++#     (positive: right).
++#
++# @dy: How far they moved down, likewise.
++#
++# @scale: The pinch's spread relative to its beginning (1 for none).
++#
++# @rotation: How far the pinch turned since the last event, in degrees
++#     clockwise.
++#
++# Since: 11.2
++##
++{ 'struct'  : 'InputGestureEvent',
++  'data'  : { 'type'     : 'InputGestureType',
++              'dx'       : 'number',
++              'dy'       : 'number',
++              'scale'    : 'number',
++              'rotation' : 'number' } }
++
+ ##
+ # @InputEventKind:
+ #
+@@ -1133,10 +1181,12 @@
+ #
+ # @mtt: a multi-touch input event
+ #
++# @gesture: a touchpad gesture input event (since 11.2)
++#
+ # Since: 2.0
+ ##
+ { 'enum': 'InputEventKind',
+-  'data': [ 'key', 'btn', 'rel', 'abs', 'mtt' ] }
++  'data': [ 'key', 'btn', 'rel', 'abs', 'mtt', 'gesture' ] }
+ 
+ ##
+ # @InputKeyEventWrapper:
+@@ -1178,6 +1228,16 @@
+ { 'struct': 'InputMultiTouchEventWrapper',
+   'data': { 'data': 'InputMultiTouchEvent' } }
+ 
++##
++# @InputGestureEventWrapper:
++#
++# @data: Touchpad gesture input event
++#
++# Since: 11.2
++##
++{ 'struct': 'InputGestureEventWrapper',
++  'data': { 'data': 'InputGestureEvent' } }
++
+ ##
+ # @InputEvent:
+ #     Input event union.
+@@ -1193,7 +1253,8 @@
+               'btn'     : 'InputBtnEventWrapper',
+               'rel'     : 'InputMoveEventWrapper',
+               'abs'     : 'InputMoveEventWrapper',
+-              'mtt'     : 'InputMultiTouchEventWrapper' } }
++              'mtt'     : 'InputMultiTouchEventWrapper',
++              'gesture' : 'InputGestureEventWrapper' } }
+ 
+ ##
+ # @input-send-event:
+diff --git a/replay/replay-input.c b/replay/replay-input.c
+index c86e00af0e..10ddf0bd32 100644
+--- a/replay/replay-input.c
++++ b/replay/replay-input.c
+@@ -17,6 +17,22 @@
+ #include "qapi/clone-visitor.h"
+ #include "qapi/qapi-visit-ui.h"
+ 
++static uint64_t double_bits(double d)
++{
++    uint64_t u;
++
++    memcpy(&u, &d, sizeof(u));
++    return u;
++}
++
++static double bits_double(uint64_t u)
++{
++    double d;
++
++    memcpy(&d, &u, sizeof(d));
++    return d;
++}
++
+ void replay_save_input_event(QemuInputEvent *evt)
+ {
+     replay_put_dword(evt->type);
+@@ -45,6 +61,13 @@ void replay_save_input_event(QemuInputEvent *evt)
+         replay_put_dword(evt->mtt.axis);
+         replay_put_qword(evt->mtt.value);
+         break;
++    case INPUT_EVENT_KIND_GESTURE:
++        replay_put_dword(evt->gesture.type);
++        replay_put_qword(double_bits(evt->gesture.dx));
++        replay_put_qword(double_bits(evt->gesture.dy));
++        replay_put_qword(double_bits(evt->gesture.scale));
++        replay_put_qword(double_bits(evt->gesture.rotation));
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+@@ -80,6 +103,13 @@ QemuInputEvent *replay_read_input_event(void)
+         evt->mtt.axis = (InputAxis)replay_get_dword();
+         evt->mtt.value = replay_get_qword();
+         break;
++    case INPUT_EVENT_KIND_GESTURE:
++        evt->gesture.type = (InputGestureType)replay_get_dword();
++        evt->gesture.dx = bits_double(replay_get_qword());
++        evt->gesture.dy = bits_double(replay_get_qword());
++        evt->gesture.scale = bits_double(replay_get_qword());
++        evt->gesture.rotation = bits_double(replay_get_qword());
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+diff --git a/ui/input.c b/ui/input.c
+index 32a3852903..91db9fd4a6 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -1,4 +1,5 @@
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "system/system.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-ui.h"
+@@ -228,6 +229,10 @@ void qmp_input_send_event(const char *device,
+             evt.mtt = *qapi->u.mtt.data;
+             break;
+ 
++        case INPUT_EVENT_KIND_GESTURE:
++            evt.gesture = *qapi->u.gesture.data;
++            break;
++
+         default:
+             g_assert_not_reached();
+         }
+@@ -276,6 +281,14 @@ static void qemu_input_event_trace(QemuConsole *src, QemuInputEvent *evt)
+         name = mtt->axis < INPUT_AXIS__MAX ? InputAxis_str(mtt->axis) : "invalid";
+         trace_input_event_mtt(idx, name, mtt->value);
+         break;
++    case INPUT_EVENT_KIND_GESTURE:
++        trace_input_event_gesture(idx,
++                                  InputGestureType_str(evt->gesture.type),
++                                  lround(evt->gesture.dx),
++                                  lround(evt->gesture.dy),
++                                  lround(evt->gesture.scale * 1000),
++                                  lround(evt->gesture.rotation * 1000));
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+@@ -493,6 +506,29 @@ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+     }
+ }
+ 
++bool qemu_input_takes_gestures(const QemuConsole *con)
++{
++    return qemu_input_find_handler(INPUT_EVENT_MASK_GESTURE, con) != NULL;
++}
++
++void qemu_input_queue_gesture(QemuConsole *src, InputGestureType type,
++                              double dx, double dy, double scale,
++                              double rotation)
++{
++    QemuInputEvent evt = {
++        .type = INPUT_EVENT_KIND_GESTURE,
++        .gesture = {
++            .type = type,
++            .dx = dx,
++            .dy = dy,
++            .scale = scale,
++            .rotation = rotation,
++        },
++    };
++
++    qemu_input_event_send(src, &evt);
++}
++
+ bool qemu_input_is_absolute(const QemuConsole *con)
+ {
+     QemuInputHandlerState *s;
+diff --git a/ui/trace-events b/ui/trace-events
+index f5f82c75db..b9385890e7 100644
+--- a/ui/trace-events
++++ b/ui/trace-events
+@@ -133,6 +133,7 @@ input_event_btn(int conidx, const char *btn, bool down) "con %d, button %s, down
+ input_event_rel(int conidx, const char *axis, int value) "con %d, axis %s, value %d"
+ input_event_abs(int conidx, const char *axis, int value) "con %d, axis %s, value 0x%x"
+ input_event_mtt(int conidx, const char *axis, int value) "con %d, axis %s, value 0x%x"
++input_event_gesture(int conidx, const char *type, int dx, int dy, int scale_milli, int rotation_milli) "con %d, %s, dx %d, dy %d, scale %d/1000, rotation %d/1000 deg"
+ input_event_sync(void) ""
+ 
+ # sdl2-input.c

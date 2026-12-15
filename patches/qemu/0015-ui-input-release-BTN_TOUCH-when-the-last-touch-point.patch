@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:31:26 -0500
+Subject: [PATCH] ui/input: release BTN_TOUCH when the last touch point lifts
+
+qemu_input_touch_event() presses INPUT_BUTTON_TOUCH with every update
+of a touch point, but never releases it, so for the guest the screen
+stays touched after the last finger has gone.  Release it once the last
+point has ended, as a touchscreen's driver does.
+
+diff --git a/ui/input.c b/ui/input.c
+index 91db9fd4a6..662eb340ef 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -752,6 +752,19 @@ void qemu_input_touch_event(QemuConsole *con,
+         }
+     }
+ 
++    /* the last contact lifted: nothing touches any more */
++    if (type == INPUT_MULTI_TOUCH_TYPE_END) {
++        for (i = 0; i < INPUT_EVENT_SLOTS_MAX; ++i) {
++            if (touch_slots[i].tracking_id != -1) {
++                break;
++            }
++        }
++        if (i == INPUT_EVENT_SLOTS_MAX) {
++            qemu_input_queue_btn(con, INPUT_BUTTON_TOUCH, false);
++            needs_sync = true;
++        }
++    }
++
+     if (needs_sync) {
+         qemu_input_event_sync();
+     }

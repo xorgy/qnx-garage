@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 13:17:37 -0500
+Subject: [PATCH] ui/console: let UIs report draws without blocking, and VRR
+ ranges
+
+A UI that hands the guest's scanout to the window system, rather than
+drawing it itself, learns asynchronously that the frame is on screen,
+and must not block the device meanwhile (gl_block stops its command
+queue).  Add a gl_drawn hook for it: with the draw left pending
+(qemu_console_set_gl_draw_pending()), qemu_console_hw_gl_drawn() lets
+the device signal the fences of the flushes before, as virtio-gpu does
+for gl_block's unblock.
+
+Let UIs say too how low the refresh rate of the monitor goes when it
+refreshes variably (QemuUIInfo::refresh_min); virtio-gpu puts that in
+its EDIDs unless its refresh_min property overrides it.
+
+diff --git a/docs/system/devices/virtio/virtio-gpu.rst b/docs/system/devices/virtio/virtio-gpu.rst
+index e2c5c73efb..77046125f7 100644
+--- a/docs/system/devices/virtio/virtio-gpu.rst
++++ b/docs/system/devices/virtio/virtio-gpu.rst
+@@ -250,4 +250,6 @@ following properties:
+  * ``refresh_min`` (default ``0``): the lowest refresh rate of the
+    outputs, in mHz, if they refresh variably between it and their
+    refresh rate.  Their EDIDs then describe variable refresh rate
+-   displays, with that range.
++   displays, with that range.  With ``0``, outputs refresh variably in
++   the range the UI reports for the host monitor that shows them, if
++   any.
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 638622f1c8..851378d285 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -78,7 +78,9 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .prefx = g->req_state[scanout].width,
+         .prefy = g->req_state[scanout].height,
+         .refresh_rate = g->req_state[scanout].refresh_rate,
+-        .refresh_min = g->conf.refresh_min,
++        /* the device's property overrides what the UI says */
++        .refresh_min = g->conf.refresh_min ? g->conf.refresh_min
++                                           : g->req_state[scanout].refresh_min,
+         .subpixel = virtio_gpu_edid_subpixel(g->req_state[scanout].subpixel),
+         .prevx = g->req_state[scanout].prev_width,
+         .prevy = g->req_state[scanout].prev_height,
+@@ -141,6 +143,7 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+     g->req_state[idx].x = info->xoff;
+     g->req_state[idx].y = info->yoff;
+     g->req_state[idx].refresh_rate = info->refresh_rate;
++    g->req_state[idx].refresh_min = info->refresh_min;
+     g->req_state[idx].width = info->width;
+     g->req_state[idx].height = info->height;
+     g->req_state[idx].width_mm = info->width_mm;
+@@ -209,6 +212,7 @@ static const GraphicHwOps virtio_gpu_ops = {
+     .text_update = virtio_gpu_text_update,
+     .ui_info = virtio_gpu_ui_info,
+     .gl_block = virtio_gpu_gl_block,
++    .gl_drawn = virtio_gpu_gl_flushed,
+ };
+ 
+ bool
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 4aee62e164..e9c2f4497d 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -102,6 +102,7 @@ struct virtio_gpu_requested_state {
+     /* the mode before the last change, which stays valid */
+     uint32_t prev_width, prev_height;
+     uint32_t prev_refresh_rate;
++    uint32_t refresh_min;
+     int x, y;
+ };
+ 
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 00c20af634..b336f1904e 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -126,6 +126,8 @@ typedef struct QemuUIInfo {
+     uint32_t  width;
+     uint32_t  height;
+     uint32_t  refresh_rate;
++    /* the lowest refresh rate when it varies, else 0 [mHz] */
++    uint32_t  refresh_min;
+ } QemuUIInfo;
+ 
+ /* cursor data format is 32bit RGBA */
+@@ -353,6 +355,11 @@ typedef struct GraphicHwOps {
+     void (*text_update)(void *opaque, uint32_t *text);
+     void (*ui_info)(void *opaque, uint32_t head, QemuUIInfo *info);
+     void (*gl_block)(void *opaque, bool block);
++    /*
++     * The UI has shown the frames flushed so far (optional): for UIs that
++     * show the scanout without blocking the device, unlike gl_block.
++     */
++    void (*gl_drawn)(void *opaque);
+ } GraphicHwOps;
+ 
+ QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
+@@ -368,6 +375,7 @@ void qemu_console_hw_update_done(QemuConsole *con);
+ void qemu_console_hw_invalidate(QemuConsole *con);
+ void qemu_console_hw_text_update(QemuConsole *con, uint32_t *chardata);
+ void qemu_console_hw_gl_block(QemuConsole *con, bool block);
++void qemu_console_hw_gl_drawn(QemuConsole *con);
+ 
+ void qemu_console_early_init(void);
+ 
+diff --git a/ui/console.c b/ui/console.c
+index 1115bc84bf..3f9ff6f520 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -210,6 +210,20 @@ void qemu_console_hw_gl_block(QemuConsole *con, bool block)
+     }
+ }
+ 
++/*
++ * The UI drew what the device flushed so far, without blocking it (the
++ * UI left a draw pending with qemu_console_set_gl_draw_pending()).
++ */
++void qemu_console_hw_gl_drawn(QemuConsole *con)
++{
++    assert(con != NULL);
++
++    con->gl_draw_pending = false;
++    if (con->hw_ops->gl_drawn) {
++        con->hw_ops->gl_drawn(con->hw);
++    }
++}
++
+ int qemu_console_get_window_id(QemuConsole *con)
+ {
+     return con->window_id;

@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:43 -0500
+Subject: [PATCH] virtio-gpu-virgl: complete a context's fenced commands when
+ it goes
+
+virglrenderer drops the fences a Venus context still has when it is
+destroyed, without signaling them.  The commands that wait for them
+stayed on the fence queue, and their descriptors with the device: each
+guest process that exits with work in flight cost the guest some of its
+control queue, until it had none left and display and rendering stopped
+for good.
+
+Answer those commands once the context is destroyed.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 1fbf3238f0..08d55f2a3a 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -556,11 +556,24 @@ static void virgl_cmd_context_destroy(VirtIOGPU *g,
+                                       struct virtio_gpu_ctrl_command *cmd)
+ {
+     struct virtio_gpu_ctx_destroy cd;
++    struct virtio_gpu_ctrl_command *fenced, *tmp;
+ 
+     VIRTIO_GPU_FILL_CMD(cd);
+     trace_virtio_gpu_cmd_ctx_destroy(cd.hdr.ctx_id);
+ 
+     virgl_renderer_context_destroy(cd.hdr.ctx_id);
++
++    /*
++     * The context's fences went with it, and signal no more.  Give the
++     * guest the commands that wait for them, or their descriptors are lost
++     * to the queue until the device is reset.
++     */
++    QTAILQ_FOREACH_SAFE(fenced, &g->fenceq, next, tmp) {
++        if ((fenced->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
++            fenced->cmd_hdr.ctx_id == cd.hdr.ctx_id) {
++            virtio_gpu_virgl_fence_signaled(g, fenced);
++        }
++    }
+ }
+ 
+ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,

@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 14:14:40 -0500
+Subject: [PATCH] virtio-gpu: tell the guest which buffers the host scans out
+ directly
+
+A host display engine can show a buffer as it is when the format and
+modifier suit its planes (direct scanout), with no copy and no
+compositing; only the guest makes its scanout buffers, so only it can
+make them so.  Let UIs say which buffers suit (QemuUIInfo's
+scanout_formats, best first; up to 128, as compositors offer many
+formats with several modifiers each), and give them to the guest
+through a QEMU extension of virtio-gpu (not in the virtio spec):
+VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS (23) and
+VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS, with display events when they
+change.  The scanout_formats property (on, off for 11.1 machines and
+older) turns it off.  docs/system/devices/virtio/virtio-gpu.rst
+describes the extension.
+
+diff --git a/docs/system/devices/virtio/virtio-gpu.rst b/docs/system/devices/virtio/virtio-gpu.rst
+index 77046125f7..5dbce056d6 100644
+--- a/docs/system/devices/virtio/virtio-gpu.rst
++++ b/docs/system/devices/virtio/virtio-gpu.rst
+@@ -253,3 +253,26 @@ following properties:
+    displays, with that range.  With ``0``, outputs refresh variably in
+    the range the UI reports for the host monitor that shows them, if
+    any.
++ * ``scanout_formats`` (default ``on``): offer the scanout formats
++   extension described below.
++
++Scanout formats extension
++-------------------------
++
++A UI that hands the guest's frames to the host's display engine as they
++are (direct scanout, as the Wayland UI can) needs them in a format and
++layout that the display engine's planes take, which only the guest,
++which allocates them, can choose.  virtio-gpu tells the guest which
++through an extension of QEMU's own, not part of the VirtIO
++specification:
++
++ * Feature bit 23, ``VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS``.
++ * ``VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS`` (``0x01ff``) takes a
++   scanout ID, after the control header and followed by 32 bits of
++   padding.  The response, ``VIRTIO_GPU_RESP_OK_QEMU_SCANOUT_FORMATS``
++   (``0x11ff``), holds a 32-bit count, 32 bits of padding, and 128
++   entries, of which the first count are valid, best first: a 32-bit
++   DRM fourcc, 32 bits of padding, and a 64-bit DRM format modifier.
++   All fields are little-endian.
++ * The list changes with the window, for example when it goes full
++   screen; the device then sends a ``VIRTIO_GPU_EVENT_DISPLAY`` event.
+diff --git a/hw/core/machine.c b/hw/core/machine.c
+index 049cdb20ec..fb9b650a81 100644
+--- a/hw/core/machine.c
++++ b/hw/core/machine.c
+@@ -47,6 +47,7 @@ GlobalProperty hw_compat_11_1[] = {
+     { "pcie-root-port", "speed", "16" },
+     { "virtio-blk-device", "fua", "off" },
+     { "virtio-gpu-device", "blob_alignment", "off" },
++    { "virtio-gpu-device", "scanout_formats", "off" },
+ };
+ const size_t hw_compat_11_1_len = G_N_ELEMENTS(hw_compat_11_1);
+ 
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 851378d285..357a488749 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -144,6 +144,10 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+     g->req_state[idx].y = info->yoff;
+     g->req_state[idx].refresh_rate = info->refresh_rate;
+     g->req_state[idx].refresh_min = info->refresh_min;
++    g->req_state[idx].scanout_format_count =
++        MIN(info->scanout_format_count, QEMU_UI_SCANOUT_FORMATS_MAX);
++    memcpy(g->req_state[idx].scanout_formats, info->scanout_formats,
++           sizeof(info->scanout_formats));
+     g->req_state[idx].width = info->width;
+     g->req_state[idx].height = info->height;
+     g->req_state[idx].width_mm = info->width_mm;
+@@ -323,6 +327,9 @@ virtio_gpu_base_get_features(VirtIODevice *vdev, uint64_t features,
+     if (virtio_gpu_context_init_enabled(g->conf)) {
+         features |= (1 << VIRTIO_GPU_F_CONTEXT_INIT);
+     }
++    if (virtio_gpu_scanout_formats_enabled(g->conf)) {
++        features |= (1 << VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS);
++    }
+     if (virtio_gpu_resource_uuid_enabled(g->conf)) {
+         features |= (1 << VIRTIO_GPU_F_RESOURCE_UUID);
+     }
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index e2d3117b59..b390b4deb3 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -842,6 +842,9 @@ virtio_gpu_rutabaga_process_cmd(VirtIOGPU *g,
+     case VIRTIO_GPU_CMD_GET_EDID:
+         virtio_gpu_get_edid(g, cmd);
+         break;
++    case VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS:
++        virtio_gpu_qemu_get_scanout_formats(g, cmd);
++        break;
+     case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
+         rutabaga_cmd_resource_create_blob(g, cmd);
+         break;
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 54075f1d02..4723e458e8 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1181,6 +1181,9 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+     case VIRTIO_GPU_CMD_GET_EDID:
+         virtio_gpu_get_edid(g, cmd);
+         break;
++    case VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS:
++        virtio_gpu_qemu_get_scanout_formats(g, cmd);
++        break;
+ #if VIRGL_VERSION_MAJOR >= 1
+     case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
+         virgl_cmd_resource_create_blob(g, cmd);
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index 0e45882097..e23f0d267e 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -261,6 +261,35 @@ void virtio_gpu_get_edid(VirtIOGPU *g,
+     virtio_gpu_ctrl_response(g, cmd, &edid.hdr, sizeof(edid));
+ }
+ 
++void virtio_gpu_qemu_get_scanout_formats(VirtIOGPU *g,
++                                         struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_cmd_qemu_get_scanout_formats get;
++    struct virtio_gpu_resp_qemu_scanout_formats resp;
++    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
++    struct virtio_gpu_requested_state *req;
++
++    VIRTIO_GPU_FILL_CMD(get);
++    virtio_gpu_bswap_32(&get, sizeof(get));
++    if (!virtio_gpu_scanout_formats_enabled(b->conf) ||
++        get.scanout >= b->conf.max_outputs) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
++
++    req = &b->req_state[get.scanout];
++    memset(&resp, 0, sizeof(resp));
++    resp.hdr.type = VIRTIO_GPU_RESP_OK_QEMU_SCANOUT_FORMATS;
++    resp.count = cpu_to_le32(MIN(req->scanout_format_count,
++                                 ARRAY_SIZE(resp.formats)));
++    for (uint32_t i = 0; i < le32_to_cpu(resp.count); i++) {
++        resp.formats[i].fourcc = cpu_to_le32(req->scanout_formats[i].fourcc);
++        resp.formats[i].modifier =
++            cpu_to_le64(req->scanout_formats[i].modifier);
++    }
++    virtio_gpu_ctrl_response(g, cmd, &resp.hdr, sizeof(resp));
++}
++
+ static bool calc_image_hostmem(pixman_format_code_t pformat,
+                                uint32_t width, uint32_t height,
+                                uint32_t *hostmem, uint32_t *rowstride_bytes)
+@@ -1191,6 +1220,9 @@ void virtio_gpu_simple_process_cmd(VirtIOGPU *g,
+     case VIRTIO_GPU_CMD_GET_EDID:
+         virtio_gpu_get_edid(g, cmd);
+         break;
++    case VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS:
++        virtio_gpu_qemu_get_scanout_formats(g, cmd);
++        break;
+     case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
+         virtio_gpu_resource_create_2d(g, cmd);
+         break;
+@@ -1966,6 +1998,8 @@ static const Property virtio_gpu_properties[] = {
+     DEFINE_PROP_SIZE("hostmem", VirtIOGPU, parent_obj.conf.hostmem, 0),
+     DEFINE_PROP_BIT("blob_alignment", VirtIOGPU, parent_obj.conf.flags,
+                     VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED, true),
++    DEFINE_PROP_BIT("scanout_formats", VirtIOGPU, parent_obj.conf.flags,
++                    VIRTIO_GPU_FLAG_SCANOUT_FORMATS_ENABLED, true),
+     DEFINE_PROP_UINT8("x-scanout-vmstate-version", VirtIOGPU, scanout_vmstate_version, 2),
+ };
+ 
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index e9c2f4497d..724a09c62a 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -103,6 +103,8 @@ struct virtio_gpu_requested_state {
+     uint32_t prev_width, prev_height;
+     uint32_t prev_refresh_rate;
+     uint32_t refresh_min;
++    uint32_t scanout_format_count;
++    QemuUIScanoutFormat scanout_formats[QEMU_UI_SCANOUT_FORMATS_MAX];
+     int x, y;
+ };
+ 
+@@ -118,6 +120,7 @@ enum virtio_gpu_base_conf_flags {
+     VIRTIO_GPU_FLAG_RESOURCE_UUID_ENABLED,
+     VIRTIO_GPU_FLAG_DRM_ENABLED,
+     VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED,
++    VIRTIO_GPU_FLAG_SCANOUT_FORMATS_ENABLED,
+ };
+ 
+ #define virtio_gpu_virgl_enabled(_cfg) \
+@@ -144,6 +147,35 @@ enum virtio_gpu_base_conf_flags {
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_DRM_ENABLED))
+ #define virtio_gpu_blob_alignment_enabled(_cfg) \
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED))
++#define virtio_gpu_scanout_formats_enabled(_cfg) \
++    (_cfg.flags & (1 << VIRTIO_GPU_FLAG_SCANOUT_FORMATS_ENABLED))
++
++/*
++ * QEMU's own extension (not in the virtio spec): which buffers the host
++ * shows a scanout from without copying them (direct scanout), so that the
++ * guest can make its scanout buffers so.  Display events tell when they
++ * change, as when the window goes full screen.
++ */
++#define VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS 23
++#define VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS 0x01ff
++#define VIRTIO_GPU_RESP_OK_QEMU_SCANOUT_FORMATS 0x11ff
++
++struct virtio_gpu_cmd_qemu_get_scanout_formats {
++    struct virtio_gpu_ctrl_hdr hdr;
++    uint32_t scanout;
++    uint32_t padding;
++};
++
++struct virtio_gpu_resp_qemu_scanout_formats {
++    struct virtio_gpu_ctrl_hdr hdr;
++    uint32_t count;
++    uint32_t padding;
++    struct {
++        uint32_t fourcc;   /* DRM_FORMAT_* */
++        uint32_t padding;
++        uint64_t modifier; /* DRM_FORMAT_MOD_* */
++    } formats[128];        /* best first */
++};
+ 
+ struct virtio_gpu_base_conf {
+     uint32_t max_outputs;
+@@ -372,6 +404,8 @@ void virtio_gpu_get_display_info(VirtIOGPU *g,
+                                  struct virtio_gpu_ctrl_command *cmd);
+ void virtio_gpu_get_edid(VirtIOGPU *g,
+                          struct virtio_gpu_ctrl_command *cmd);
++void virtio_gpu_qemu_get_scanout_formats(VirtIOGPU *g,
++                                         struct virtio_gpu_ctrl_command *cmd);
+ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
+                                   uint32_t nr_entries, uint32_t offset,
+                                   struct virtio_gpu_ctrl_command *cmd,
+diff --git a/include/ui/console.h b/include/ui/console.h
+index b336f1904e..1f0d24e0e4 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -115,6 +115,14 @@ typedef enum QemuUISubpixel {
+     QEMU_UI_SUBPIXEL_NONE,
+ } QemuUISubpixel;
+ 
++#define QEMU_UI_SCANOUT_FORMATS_MAX 128
++
++typedef struct QemuUIScanoutFormat {
++    uint32_t fourcc;
++    uint32_t padding;
++    uint64_t modifier;
++} QemuUIScanoutFormat;
++
+ typedef struct QemuUIInfo {
+     /* physical dimension */
+     uint16_t width_mm;
+@@ -128,6 +136,13 @@ typedef struct QemuUIInfo {
+     uint32_t  refresh_rate;
+     /* the lowest refresh rate when it varies, else 0 [mHz] */
+     uint32_t  refresh_min;
++    /*
++     * The buffers the UI can hand to the host's display engine as they are
++     * (direct scanout), when the guest's frame covers what it shows, best
++     * first: DRM fourcc and modifier.
++     */
++    uint32_t  scanout_format_count;
++    QemuUIScanoutFormat scanout_formats[QEMU_UI_SCANOUT_FORMATS_MAX];
+ } QemuUIInfo;
+ 
+ /* cursor data format is 32bit RGBA */

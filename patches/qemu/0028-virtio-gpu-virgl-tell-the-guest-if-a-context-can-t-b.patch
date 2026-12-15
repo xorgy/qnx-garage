@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:43 -0500
+Subject: [PATCH] virtio-gpu-virgl: tell the guest if a context can't be
+ created
+
+virgl_renderer_context_create() and its _with_flags() variant can fail:
+the renderer may lack the capset asked for, or fail to start a process
+for the context.  The guest was told all is well, and found out with the
+first command it submitted to the context, if at all.  Answer with an
+error.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 5ea5fb92b5..b11d4f86fe 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -503,6 +503,7 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
+                                      struct virtio_gpu_ctrl_command *cmd)
+ {
+     struct virtio_gpu_ctx_create cc;
++    int ret;
+ 
+     VIRTIO_GPU_FILL_CMD(cc);
+     trace_virtio_gpu_cmd_ctx_create(cc.hdr.ctx_id,
+@@ -517,15 +518,24 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
+         }
+ 
+ #if VIRGL_VERSION_MAJOR >= 1
+-        virgl_renderer_context_create_with_flags(cc.hdr.ctx_id,
+-                                                 cc.context_init,
+-                                                 cc.nlen,
+-                                                 cc.debug_name);
+-        return;
++        ret = virgl_renderer_context_create_with_flags(cc.hdr.ctx_id,
++                                                       cc.context_init,
++                                                       cc.nlen,
++                                                       cc.debug_name);
++        goto out;
+ #endif
+     }
+ 
+-    virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen, cc.debug_name);
++    ret = virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen, cc.debug_name);
++
++#if VIRGL_VERSION_MAJOR >= 1
++out:
++#endif
++    if (ret) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to create context %u: %d\n",
++                      __func__, cc.hdr.ctx_id, ret);
++        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++    }
+ }
+ 
+ static void virgl_cmd_context_destroy(VirtIOGPU *g,

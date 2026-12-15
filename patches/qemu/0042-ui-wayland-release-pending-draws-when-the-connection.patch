@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 11:04:38 -0500
+Subject: [PATCH] ui/wayland: release pending draws when the connection is lost
+
+A draw that the compositor had yet to present when the connection was lost
+stayed pending for good.  virtio-gpu took each later flush for one that
+waits for it, and its fence for the device's timeout: every frame took
+100 ms for as long as the VM went on.  Release the draws with the
+connection, and leave none pending after.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 2541371db2..f004f88ff1 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -2205,7 +2205,7 @@ static void wl_scanout_flush(DisplayChangeListener *dcl, uint32_t x,
+                                      qemu_dmabuf_get_width(d),
+                                      qemu_dmabuf_get_height(d),
+                                      qemu_dmabuf_get_y0_top(d));
+-    if (qemu_dmabuf_get_allow_fences(d)) {
++    if (qemu_dmabuf_get_allow_fences(d) && !wld.lost) {
+         win->draw_pending = true;
+         qemu_console_set_gl_draw_pending(dcl->con, true);
+         if (win->resize_pending) {
+@@ -2527,6 +2527,10 @@ static void wl_lost(void)
+     error_report("wayland: lost the connection to the compositor: %s",
+                  strerror(wl_display_get_error(wld.dpy)));
+     qemu_set_fd_handler(wl_display_get_fd(wld.dpy), NULL, NULL, NULL);
++    /* what is pending won't be shown: don't let the guest wait for it */
++    for (guint i = 0; wld.windows && i < wld.windows->len; i++) {
++        window_release_draw(g_ptr_array_index(wld.windows, i));
++    }
+     qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+ }
+ 

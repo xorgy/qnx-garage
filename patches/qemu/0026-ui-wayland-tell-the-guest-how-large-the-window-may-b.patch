@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:38:02 -0500
+Subject: [PATCH] ui/wayland: tell the guest how large the window may become
+
+Give the guest the box that covers each of the compositor's outputs, as
+it is oriented and in the window's device pixels (from xdg-output's
+logical sizes, or wl_output's modes without it), as the largest the
+window may become, so that virtio-gpu lists a mode of that size.
+
+diff --git a/include/ui/wayland.h b/include/ui/wayland.h
+index 8c9c80555a..bfee57bfd7 100644
+--- a/include/ui/wayland.h
++++ b/include/ui/wayland.h
+@@ -45,6 +45,12 @@ void qemu_wayland_free(QemuWayland *wl);
+ bool qemu_wayland_find_output_by_global(QemuWayland *wl, uint32_t global,
+                                         QemuWaylandOutput *out);
+ 
++/*
++ * The size of a box covering each output, each as it is oriented (its
++ * logical size); false if there are none.
++ */
++bool qemu_wayland_outputs_bounds(QemuWayland *wl, int *width, int *height);
++
+ /*
+  * Fills in the physical size and subpixel layout of a width x height area
+  * of guest pixels on output, where each guest pixel is scale device pixels.
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 1dee30959b..80e9106dc0 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -804,7 +804,7 @@ static void window_update_ui_info(WlWindow *win)
+ {
+     QemuUIInfo info = { 0 };
+     QemuWaylandOutput out;
+-    int w, h;
++    int w, h, bw, bh;
+ 
+     if (!win->configured || !win->target_width || !win->target_height ||
+         !qemu_console_ui_info_supported(win->dcl.con)) {
+@@ -813,6 +813,11 @@ static void window_update_ui_info(WlWindow *win)
+     window_device_size(win, win->target_width, win->target_height, &w, &h);
+     info.width = w;
+     info.height = h;
++    if (qemu_wayland_outputs_bounds(wld.wl, &bw, &bh)) {
++        window_device_size(win, bw, bh, &bw, &bh);
++        info.bound_width = MAX(bw, w);
++        info.bound_height = MAX(bh, h);
++    }
+     if (win->output &&
+         qemu_wayland_find_output_by_global(wld.wl, win->output, &out)) {
+         info.refresh_rate = out.refresh_rate;
+diff --git a/ui/wayland.c b/ui/wayland.c
+index 52a92970d1..62d5ff6fd6 100644
+--- a/ui/wayland.c
++++ b/ui/wayland.c
+@@ -621,6 +621,29 @@ bool qemu_wayland_find_output_by_global(QemuWayland *wl, uint32_t global,
+     return false;
+ }
+ 
++bool qemu_wayland_outputs_bounds(QemuWayland *wl, int *width, int *height)
++{
++    Output *o;
++
++    *width = *height = 0;
++    if (!wl) {
++        return false;
++    }
++    qemu_wayland_dispatch(wl);
++    QLIST_FOREACH(o, &wl->outputs, next) {
++        int w = o->width, h = o->height;
++
++        if (!w || !h) {
++            /* no xdg-output: the mode, turned as the output is */
++            w = rotated(o->transform) ? o->mode_height : o->mode_width;
++            h = rotated(o->transform) ? o->mode_width : o->mode_height;
++        }
++        *width = MAX(*width, w);
++        *height = MAX(*height, h);
++    }
++    return *width && *height;
++}
++
+ void qemu_wayland_output_physical_info(const QemuWaylandOutput *output,
+                                        double scale, QemuUIInfo *info)
+ {

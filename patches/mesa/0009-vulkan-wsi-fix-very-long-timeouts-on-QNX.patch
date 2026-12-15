@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:34:03 -0500
+Subject: [PATCH] vulkan/wsi: fix very long timeouts on QNX
+
+os_time_get_absolute_timeout() returns OS_TIMEOUT_INFINITE for timeouts
+that the clock cannot count to, as it does for UINT64_MAX.  The QNX WSIs
+made a time before the clock began of it, with which the wait failed at
+once: acquires and waits for presents with a timeout like INT64_MAX spun
+with the swapchain locked.  Wait for those without a deadline.
+
+Also have acquires look once more for an image when the time is up, as
+waits for presents did.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+index d08d1635be4..d9277aea717 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_display.c
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -919,12 +919,16 @@ wsi_qnx_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
+    return &chain->images[image_index].base;
+ }
+ 
+-static void
++/* When a timeout ends; false if never (as those past what the clock counts). */
++static bool
+ abs_timeout(uint64_t timeout_ns, struct timespec *ts)
+ {
+    const int64_t abs = os_time_get_absolute_timeout(timeout_ns);
++   if (abs == (int64_t)OS_TIMEOUT_INFINITE)
++      return false;
+    ts->tv_sec = abs / 1000000000;
+    ts->tv_nsec = abs % 1000000000;
++   return true;
+ }
+ 
+ static VkResult
+@@ -934,9 +938,8 @@ wsi_qnx_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
+    struct timespec deadline;
+-   const bool forever = info->timeout == UINT64_MAX;
+-   if (!forever)
+-      abs_timeout(info->timeout, &deadline);
++   const bool forever = !abs_timeout(info->timeout, &deadline);
++   bool expired = false;
+ 
+    mtx_lock(&chain->mutex);
+    VkResult result;
+@@ -965,13 +968,16 @@ wsi_qnx_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+          result = VK_NOT_READY;
+          break;
+       }
+-      if (forever) {
+-         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
+-      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
+-                                           &deadline) == thrd_timedout) {
++      if (expired) {
+          result = VK_TIMEOUT;
+          break;
+       }
++      /* (looks once more when the time is up) */
++      if (forever)
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      else
++         expired = u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                             &deadline) == thrd_timedout;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;
+@@ -1025,9 +1031,8 @@ wsi_qnx_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
+    struct timespec deadline;
+-   const bool forever = timeout == UINT64_MAX;
+-   if (!forever)
+-      abs_timeout(timeout, &deadline);
++   const bool forever = !abs_timeout(timeout, &deadline);
++   bool expired = false;
+ 
+    mtx_lock(&chain->mutex);
+    VkResult result = VK_SUCCESS;
+@@ -1036,17 +1041,15 @@ wsi_qnx_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+          result = chain->status;
+          break;
+       }
+-      if (!timeout) {
++      if (!timeout || expired) {
+          result = VK_TIMEOUT;
+          break;
+       }
+-      if (forever) {
++      if (forever)
+          u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
+-      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
+-                                           &deadline) == thrd_timedout) {
+-         result = chain->presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
+-         break;
+-      }
++      else
++         expired = u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                             &deadline) == thrd_timedout;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index 43c393e0565..4d959babf75 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -526,12 +526,16 @@ image_of_buffer(const struct wsi_screen_swapchain *chain, screen_buffer_t buffer
+    return -1;
+ }
+ 
+-static void
++/* When a timeout ends; false if never (as those past what the clock counts). */
++static bool
+ abs_timeout(uint64_t timeout_ns, struct timespec *ts)
+ {
+    const int64_t abs = os_time_get_absolute_timeout(timeout_ns);
++   if (abs == (int64_t)OS_TIMEOUT_INFINITE)
++      return false;
+    ts->tv_sec = abs / 1000000000;
+    ts->tv_nsec = abs % 1000000000;
++   return true;
+ }
+ 
+ static VkResult
+@@ -541,9 +545,8 @@ wsi_screen_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
+    struct timespec deadline;
+-   const bool forever = info->timeout == UINT64_MAX;
+-   if (!forever)
+-      abs_timeout(info->timeout, &deadline);
++   const bool forever = !abs_timeout(info->timeout, &deadline);
++   bool expired = false;
+ 
+    mtx_lock(&chain->mutex);
+    VkResult result;
+@@ -571,13 +574,16 @@ wsi_screen_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+          result = VK_NOT_READY;
+          break;
+       }
+-      if (forever) {
+-         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
+-      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
+-                                           &deadline) == thrd_timedout) {
++      if (expired) {
+          result = VK_TIMEOUT;
+          break;
+       }
++      /* (looks once more when the time is up) */
++      if (forever)
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      else
++         expired = u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                             &deadline) == thrd_timedout;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;
+@@ -648,9 +654,8 @@ wsi_screen_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
+    struct timespec deadline;
+-   const bool forever = timeout == UINT64_MAX;
+-   if (!forever)
+-      abs_timeout(timeout, &deadline);
++   const bool forever = !abs_timeout(timeout, &deadline);
++   bool expired = false;
+ 
+    mtx_lock(&chain->mutex);
+    VkResult result = VK_SUCCESS;
+@@ -659,17 +664,15 @@ wsi_screen_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+          result = chain->status;
+          break;
+       }
+-      if (!timeout) {
++      if (!timeout || expired) {
+          result = VK_TIMEOUT;
+          break;
+       }
+-      if (forever) {
++      if (forever)
+          u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
+-      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
+-                                           &deadline) == thrd_timedout) {
+-         result = chain->presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
+-         break;
+-      }
++      else
++         expired = u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                             &deadline) == thrd_timedout;
+    }
+    mtx_unlock(&chain->mutex);
+    return result;

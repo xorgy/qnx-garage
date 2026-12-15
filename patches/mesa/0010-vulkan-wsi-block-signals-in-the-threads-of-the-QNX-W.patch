@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:34:24 -0500
+Subject: [PATCH] vulkan/wsi: block signals in the threads of the QNX WSIs
+
+A signal the application handles could be delivered to a thread of a
+swapchain, where it ended a flip, a post to a Screen window or the wait
+for its buffers with EINTR: the swapchain then failed with
+VK_ERROR_DEVICE_LOST or VK_ERROR_SURFACE_LOST_KHR.  Make the threads with
+u_thread_create(), which blocks signals in them.  Queries of the displays
+run in the threads of the application: repeat those.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+index d9277aea717..2cfd22a310b 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_display.c
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -174,6 +174,17 @@ mode_valid(const struct wsi_qnx_mode *mode)
+    return false;
+ }
+ 
++/* A devctl that only asks for something, again if a signal interrupted it. */
++static int
++query_devctl(int fd, int dcmd, void *data, size_t size)
++{
++   int ret;
++   do {
++      ret = devctl(fd, dcmd, data, size, NULL);
++   } while (ret == EINTR);
++   return ret;
++}
++
+ /* Brings the connectors up to date with the device.  Must hold the mutex. */
+ static VkResult
+ wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
+@@ -183,7 +194,7 @@ wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
+ 
+    struct virtgpu_qnx_display_info info;
+    const int ret =
+-      devctl(wsi->fd, DCMD_VIRTGPU_DISPLAY_INFO, &info, sizeof(info), NULL);
++      query_devctl(wsi->fd, DCMD_VIRTGPU_DISPLAY_INFO, &info, sizeof(info));
+    if (ret)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (info.generation == wsi->generation)
+@@ -200,9 +211,9 @@ wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
+          .scanout = i,
+       };
+       if (connector->connected &&
+-          devctl(wsi->fd, DCMD_VIRTGPU_SCANOUT_FORMATS,
+-                 &connector->scanout_formats,
+-                 sizeof(connector->scanout_formats), NULL))
++          query_devctl(wsi->fd, DCMD_VIRTGPU_SCANOUT_FORMATS,
++                       &connector->scanout_formats,
++                       sizeof(connector->scanout_formats)))
+          connector->scanout_formats.count = 0;
+       if (d->name[0])
+          snprintf(connector->name, sizeof(connector->name), "%s %s (virtio-gpu %u)",
+@@ -1974,7 +1985,10 @@ wsi_qnx_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       image->state = WSI_QNX_IMAGE_IDLE;
+    }
+ 
+-   if (thrd_create(&chain->thread, wsi_qnx_present_thread, chain) !=
++   /* (with signals blocked: one the application handles would interrupt a
++    * flip, which is an error for the swapchain)
++    */
++   if (u_thread_create(&chain->thread, wsi_qnx_present_thread, chain) !=
+        thrd_success) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto fail;
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index 4d959babf75..cd1220f388f 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -1304,14 +1304,17 @@ wsi_screen_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+          goto fail;
+    }
+ 
+-   if (thrd_create(&chain->dequeue_thread, wsi_screen_dequeue_thread, chain) !=
+-       thrd_success) {
++   /* (with signals blocked: one the application handles would interrupt their
++    * calls to Screen, which is an error for the swapchain)
++    */
++   if (u_thread_create(&chain->dequeue_thread, wsi_screen_dequeue_thread,
++                       chain) != thrd_success) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto fail;
+    }
+    chain->dequeue_started = true;
+-   if (thrd_create(&chain->present_thread, wsi_screen_present_thread, chain) !=
+-       thrd_success) {
++   if (u_thread_create(&chain->present_thread, wsi_screen_present_thread,
++                       chain) != thrd_success) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto fail;
+    }

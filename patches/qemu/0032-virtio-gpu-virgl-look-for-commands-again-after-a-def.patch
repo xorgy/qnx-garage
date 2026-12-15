@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:43 -0500
+Subject: [PATCH] virtio-gpu-virgl: look for commands again after a deferred
+ reset
+
+A reset has to wait for the memory regions of mapped blobs to go, which
+takes an RCU grace period.  A driver that resets the device and starts
+right over can queue its first commands within that time;
+virtio_gpu_gl_handle_ctrl() leaves them on the virtqueue then, and
+nothing looked at the queue again once the reset was through, so that
+driver waited forever.  Run the control queue's handler then.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 08d55f2a3a..372f422cda 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -113,12 +113,17 @@ to_hostmem_region(MemoryRegion *mr)
+ static void virtio_gpu_virgl_resume_cmdq_bh(void *opaque)
+ {
+     VirtIOGPU *g = opaque;
++    bool was_reset = VIRTIO_GPU_GL(g)->renderer_state == RS_RESET;
+ 
+     if (!virtio_gpu_virgl_update_render_state(g)) {
+         return;
+     }
+ 
+     virtio_gpu_process_cmdq(g);
++    if (was_reset) {
++        /* commands that came before the reset could finish are still queued */
++        qemu_bh_schedule(g->ctrl_bh);
++    }
+ }
+ 
+ /*

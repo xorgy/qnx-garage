@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 11:04:38 -0500
+Subject: [PATCH] tests/qtest: skip virtio-gpu-gl-test if virglrenderer has no
+ Venus
+
+A virglrenderer built without its render server fails to start when the
+device asks for Venus.  The device then answers no command, and the tests
+timed out where they are to be skipped.  Look for Venus' capset first.
+
+Also build the test only with GBM, which the egl-headless display needs.
+
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index d658cdbf10..e6f4a41fac 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -59,7 +59,7 @@ qtests_filter = \
+ qtests_i386 = \
+   (slirp.found() ? ['pxe-test'] : []) + \
+   qtests_filter + \
+-  (virgl.found() and opengl.found() and                                                     \
++  (virgl.found() and opengl.found() and gbm.found() and                                     \
+    config_all_devices.has_key('CONFIG_VIRTIO_PCI') and                                      \
+    config_all_devices.has_key('CONFIG_Q35') ? ['virtio-gpu-gl-test'] : []) +                \
+   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
+diff --git a/tests/qtest/virtio-gpu-gl-test.c b/tests/qtest/virtio-gpu-gl-test.c
+index 665124923f..f74439dac7 100644
+--- a/tests/qtest/virtio-gpu-gl-test.c
++++ b/tests/qtest/virtio-gpu-gl-test.c
+@@ -56,6 +56,17 @@ static void gpu_init(GpuTest *t)
+     qvirtio_set_driver_ok(vdev);
+ }
+ 
++static void gpu_stop(GpuTest *t)
++{
++    qvirtqueue_cleanup(t->dev->vdev.bus, t->vq, &t->alloc);
++    qvirtio_pci_device_disable(t->dev);
++    g_free(t->dev);
++    qpci_free_pc(t->bus);
++    alloc_destroy(&t->alloc);
++    qtest_quit(t->qts);
++}
++
++/* Starts QEMU and the device, or skips the test. */
+ static bool gpu_start(GpuTest *t)
+ {
+     QPCIAddress addr = { .devfn = -1 };
+@@ -78,19 +89,21 @@ static bool gpu_start(GpuTest *t)
+     /* where blobs are mapped, or their memory regions go at once */
+     qpci_iomap(t->dev->pdev, HOSTMEM_BAR, NULL);
+     gpu_init(t);
++    /*
++     * A virglrenderer built without Venus fails to start when asked for it,
++     * and the device answers nothing then.  Its capset is missing too, next
++     * to the two of VirGL.
++     */
++    if (qvirtio_config_readl(&t->dev->vdev,
++                             offsetof(struct virtio_gpu_config,
++                                      num_capsets)) < 3) {
++        g_test_skip("no Venus in virglrenderer");
++        gpu_stop(t);
++        return false;
++    }
+     return true;
+ }
+ 
+-static void gpu_stop(GpuTest *t)
+-{
+-    qvirtqueue_cleanup(t->dev->vdev.bus, t->vq, &t->alloc);
+-    qvirtio_pci_device_disable(t->dev);
+-    g_free(t->dev);
+-    qpci_free_pc(t->bus);
+-    alloc_destroy(&t->alloc);
+-    qtest_quit(t->qts);
+-}
+-
+ /* Puts a command on the queue, for a later gpu_kick(). */
+ static Command gpu_queue(GpuTest *t, const void *req, size_t size)
+ {

@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:34:13 -0500
+Subject: [PATCH] ui/input: let key events carry what the key types
+
+Key events reach the guest as key codes, which it maps to characters
+with a keyboard layout of its own.  Where the guest has no layout
+matching the host's, or where it should simply follow whatever layout
+the host has at the moment, it needs to know what the key types on the
+host.
+
+Give QemuInputKeyEvent an optional X11 keysym of what the key types
+with the modifiers held, and its keycap (its keysym without modifiers),
+for UIs that know them: qemu_input_event_send_key_sym() and
+qkbd_state_key_event_sym() take them; the existing functions pass none.
+Keysyms of characters beyond Latin-1 are given in their Unicode form so
+that devices need no keysym tables.
+
+Record/replay saves them with key events, hence the new REPLAY_VERSION.
+
+diff --git a/include/ui/input.h b/include/ui/input.h
+index a8bc1c7232..6591f42ed2 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -22,6 +22,16 @@ typedef struct QemuInputHandlerState QemuInputHandlerState;
+ typedef struct QemuInputKeyEvent {
+     unsigned int key;
+     bool down;
++    /*
++     * What the key types in the host's keyboard layout, if the UI knows
++     * (else 0): the X11 keysym with the modifiers held, and the keycap,
++     * the key's keysym without modifiers in the layout in use.  Keysyms
++     * of characters beyond Latin-1 (other than the 0xffxx block of
++     * function and keypad keys) are in their Unicode form, 0x1000000 plus
++     * the code point.
++     */
++    uint32_t keysym;
++    uint32_t keycap;
+ } QemuInputKeyEvent;
+ 
+ typedef struct QemuInputEvent {
+@@ -63,6 +73,10 @@ void qemu_input_event_sync_impl(void);
+ 
+ void qemu_input_event_send_key_linux(QemuConsole *src, unsigned int lnx,
+                                      bool down);
++/* A key with what it types in the host's layout (see QemuInputKeyEvent). */
++void qemu_input_event_send_key_sym(QemuConsole *src, unsigned int lnx,
++                                   bool down, uint32_t keysym,
++                                   uint32_t keycap);
+ void qemu_input_event_send_key_number(QemuConsole *src, int num, bool down);
+ void qemu_input_event_send_key_delay(uint32_t delay_ms);
+ int qemu_input_key_number_to_qcode(unsigned int nr);
+diff --git a/include/ui/kbd-state.h b/include/ui/kbd-state.h
+index a70d5b5746..5d2f1d2c0a 100644
+--- a/include/ui/kbd-state.h
++++ b/include/ui/kbd-state.h
+@@ -60,6 +60,21 @@ void qkbd_state_free(QKbdState *kbd);
+  */
+ void qkbd_state_key_event(QKbdState *kbd, unsigned int lnx, bool down);
+ 
++/**
++ * qkbd_state_key_event_sym: process key event, with what the key types.
++ *
++ * As qkbd_state_key_event(), also passing on to the guest what the key
++ * types in the host's keyboard layout, for guest keyboards that take it.
++ *
++ * @kbd: state tracker state.
++ * @lnx: the key pressed or released.
++ * @down: true for key down events, false otherwise.
++ * @keysym: the X11 keysym the key types (see QemuInputKeyEvent), or 0.
++ * @keycap: the X11 keysym of the key without modifiers, or 0.
++ */
++void qkbd_state_key_event_sym(QKbdState *kbd, unsigned int lnx, bool down,
++                              uint32_t keysym, uint32_t keycap);
++
+ /**
+  * qkbd_state_set_delay: set key press delay.
+  *
+diff --git a/replay/replay-input.c b/replay/replay-input.c
+index 10ddf0bd32..347143808e 100644
+--- a/replay/replay-input.c
++++ b/replay/replay-input.c
+@@ -41,6 +41,8 @@ void replay_save_input_event(QemuInputEvent *evt)
+     case INPUT_EVENT_KIND_KEY:
+         replay_put_dword(evt->key.key);
+         replay_put_byte(evt->key.down);
++        replay_put_dword(evt->key.keysym);
++        replay_put_dword(evt->key.keycap);
+         break;
+     case INPUT_EVENT_KIND_BTN:
+         replay_put_dword(evt->btn.button);
+@@ -83,6 +85,8 @@ QemuInputEvent *replay_read_input_event(void)
+     case INPUT_EVENT_KIND_KEY:
+         evt->key.key = replay_get_dword();
+         evt->key.down = replay_get_byte();
++        evt->key.keysym = replay_get_dword();
++        evt->key.keycap = replay_get_dword();
+         break;
+     case INPUT_EVENT_KIND_BTN:
+         evt->btn.button = (InputButton)replay_get_dword();
+diff --git a/replay/replay.c b/replay/replay.c
+index 14437b3256..03987194b3 100644
+--- a/replay/replay.c
++++ b/replay/replay.c
+@@ -22,7 +22,7 @@
+ 
+ /* Current version of the replay mechanism.
+    Increase it when file format changes. */
+-#define REPLAY_VERSION              0xe0200e
++#define REPLAY_VERSION              0xe0200f
+ /* Size of replay log header */
+ #define HEADER_SIZE                 (sizeof(uint32_t) + sizeof(uint64_t))
+ 
+diff --git a/scripts/replay-dump.py b/scripts/replay-dump.py
+index ce1031b4ad..2d72c4d3fa 100755
+--- a/scripts/replay-dump.py
++++ b/scripts/replay-dump.py
+@@ -401,6 +401,9 @@ def decode_end(eid, name, dumpfile):
+ # EVENT_ASYNC_INPUT has changed
+ v14_event_table = v13_event_table
+ 
++# EVENT_ASYNC_INPUT has changed again (key events carry keysyms)
++v15_event_table = v14_event_table
++
+ def parse_arguments():
+     "Grab arguments for script"
+     parser = argparse.ArgumentParser()
+@@ -419,7 +422,10 @@ def decode_file(filename):
+     # see REPLAY_VERSION
+     print("HEADER: version 0x%x" % (version))
+ 
+-    if version == 0xe0200e:
++    if version == 0xe0200f:
++        event_decode_table = v15_event_table
++        replay_state.checkpoint_start = 30
++    elif version == 0xe0200e:
+         event_decode_table = v14_event_table
+         replay_state.checkpoint_start = 30
+     elif version == 0xe0200d:
+diff --git a/tools/qemu-vnc/input.c b/tools/qemu-vnc/input.c
+index a1e9ff0086..0e16983454 100644
+--- a/tools/qemu-vnc/input.c
++++ b/tools/qemu-vnc/input.c
+@@ -66,6 +66,14 @@ void qemu_input_event_send_key_delay(uint32_t delay_ms)
+ {
+ }
+ 
++void qemu_input_event_send_key_sym(QemuConsole *src, unsigned int lnx,
++                                   bool down, uint32_t keysym,
++                                   uint32_t keycap)
++{
++    /* the D-Bus keyboard interface has no keysyms */
++    qemu_input_event_send_key_linux(src, lnx, down);
++}
++
+ void qemu_input_event_send_key_linux(QemuConsole *src, unsigned int lnx,
+                                      bool down)
+ {
+diff --git a/ui/input.c b/ui/input.c
+index 662eb340ef..e14b35e7a7 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -211,6 +211,7 @@ void qmp_input_send_event(const char *device,
+         case INPUT_EVENT_KIND_KEY:
+             evt.key.key = qemu_input_key_value_to_linux(qapi->u.key.data->key);
+             evt.key.down = qapi->u.key.data->down;
++            evt.key.keysym = evt.key.keycap = 0;
+             break;
+ 
+         case INPUT_EVENT_KIND_BTN:
+@@ -260,6 +261,9 @@ static void qemu_input_event_trace(QemuConsole *src, QemuInputEvent *evt)
+         key = &evt->key;
+         name = QKeyCode_str(qemu_input_linux_to_qcode(key->key));
+         trace_input_event_key_qcode(idx, name, key->down);
++        if (key->keysym || key->keycap) {
++            trace_input_event_keysym(idx, key->keysym, key->keycap);
++        }
+         break;
+     case INPUT_EVENT_KIND_BTN:
+         btn = &evt->btn;
+@@ -437,12 +441,21 @@ void qemu_input_event_sync(void)
+ 
+ void qemu_input_event_send_key_linux(QemuConsole *src, unsigned int lnx,
+                                      bool down)
++{
++    qemu_input_event_send_key_sym(src, lnx, down, 0, 0);
++}
++
++void qemu_input_event_send_key_sym(QemuConsole *src, unsigned int lnx,
++                                   bool down, uint32_t keysym,
++                                   uint32_t keycap)
+ {
+     QemuInputEvent evt = {
+         .type = INPUT_EVENT_KIND_KEY,
+         .key = {
+             .key = lnx,
+             .down = down,
++            .keysym = keysym,
++            .keycap = keycap,
+         },
+     };
+ 
+diff --git a/ui/kbd-state.c b/ui/kbd-state.c
+index c407327da5..ef228ec5e7 100644
+--- a/ui/kbd-state.c
++++ b/ui/kbd-state.c
+@@ -39,6 +39,12 @@ bool qkbd_state_key_get(QKbdState *kbd, unsigned int lnx)
+ }
+ 
+ void qkbd_state_key_event(QKbdState *kbd, unsigned int lnx, bool down)
++{
++    qkbd_state_key_event_sym(kbd, lnx, down, 0, 0);
++}
++
++void qkbd_state_key_event_sym(QKbdState *kbd, unsigned int lnx, bool down,
++                              uint32_t keysym, uint32_t keycap)
+ {
+     bool state;
+ 
+@@ -106,7 +112,7 @@ void qkbd_state_key_event(QKbdState *kbd, unsigned int lnx, bool down)
+ 
+     /* send to guest */
+     if (qemu_console_is_graphic(kbd->con)) {
+-        qemu_input_event_send_key_linux(kbd->con, lnx, down);
++        qemu_input_event_send_key_sym(kbd->con, lnx, down, keysym, keycap);
+         if (kbd->key_delay_ms) {
+             qemu_input_event_send_key_delay(kbd->key_delay_ms);
+         }
+diff --git a/ui/trace-events b/ui/trace-events
+index b9385890e7..b0b1ca1bf4 100644
+--- a/ui/trace-events
++++ b/ui/trace-events
+@@ -129,6 +129,7 @@ vnc_tight_zlib_init(void *state, int stream_id, const void *opaque) "VNC tight z
+ 
+ # input.c
+ input_event_key_qcode(int conidx, const char *qcode, bool down) "con %d, key qcode %s, down %d"
++input_event_keysym(int conidx, uint32_t keysym, uint32_t keycap) "con %d, keysym 0x%x, cap 0x%x"
+ input_event_btn(int conidx, const char *btn, bool down) "con %d, button %s, down %d"
+ input_event_rel(int conidx, const char *axis, int value) "con %d, axis %s, value %d"
+ input_event_abs(int conidx, const char *axis, int value) "con %d, axis %s, value 0x%x"

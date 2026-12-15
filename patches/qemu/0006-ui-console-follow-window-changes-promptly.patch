@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 12:44:53 -0500
+Subject: [PATCH] ui/console: follow window changes promptly
+
+UI info (the window's size, its monitor's refresh rate and physical
+properties) reached the guest only after a second without changes, so a
+guest followed a resize or a move to another monitor a second late, and
+not at all while the user kept dragging.  Tell the guest about the first
+change at once, then about the latest at most every 100 ms: guests can
+follow the window as it changes (virtio-gpu keeps the previous mode
+valid for that) without a mode change for every pixel.
+
+diff --git a/ui/console-priv.h b/ui/console-priv.h
+index 68eef3a7ce..470f302d2d 100644
+--- a/ui/console-priv.h
++++ b/ui/console-priv.h
+@@ -24,6 +24,8 @@ struct QemuConsole {
+     int window_id;
+     QemuUIInfo ui_info;
+     QEMUTimer *ui_timer;
++    /* when the device last got ui_info [QEMU_CLOCK_REALTIME ms] */
++    int64_t ui_info_sent_ms;
+     const GraphicHwOps *hw_ops;
+     void *hw;
+     CoQueue dump_queue;
+diff --git a/ui/console.c b/ui/console.c
+index e93f3ef535..1115bc84bf 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -688,9 +688,16 @@ static void dpy_set_ui_info_timer(void *opaque)
+     QemuConsole *con = opaque;
+     uint32_t head = qemu_console_get_head(con);
+ 
++    con->ui_info_sent_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+     con->hw_ops->ui_info(con->hw, head, &con->ui_info);
+ }
+ 
++/*
++ * The least time between updates of the guest's view of the UI while the
++ * user resizes the window, or moves it between monitors [ms].
++ */
++#define UI_INFO_INTERVAL_MS 100
++
+ bool qemu_console_ui_info_supported(const QemuConsole *con)
+ {
+     if (con == NULL) {
+@@ -709,6 +716,8 @@ const QemuUIInfo *qemu_console_get_ui_info(const QemuConsole *con)
+ 
+ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay)
+ {
++    int64_t now, when;
++
+     if (!qemu_console_ui_info_supported(con)) {
+         return -1;
+     }
+@@ -719,12 +728,19 @@ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay)
+ 
+     /*
+      * Typically we get a flood of these as the user resizes the window.
+-     * Wait until the dust has settled (one second without updates), then
+-     * go notify the guest.
++     * Tell the guest about the first at once, then about the latest at most
++     * every UI_INFO_INTERVAL_MS, so that it can follow the window as it
++     * changes (virtio-gpu keeps the previous mode valid for that) without
++     * a mode change for every pixel.
+      */
++    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    when = now;
++    if (delay && con->ui_info_sent_ms &&
++        now < con->ui_info_sent_ms + UI_INFO_INTERVAL_MS) {
++        when = con->ui_info_sent_ms + UI_INFO_INTERVAL_MS;
++    }
+     con->ui_info = *info;
+-    timer_mod(con->ui_timer,
+-              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (delay ? 1000 : 0));
++    timer_mod(con->ui_timer, when);
+     return 0;
+ }
+ 

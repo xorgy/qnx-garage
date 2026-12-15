@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 16:23:47 -0500
+Subject: [PATCH] ui/wayland: forward the seat's touch screen
+
+wl_touch points go to the guest's multi-touch device, each in a free
+slot of QEMU's ten, at its position on the window scaled to the console
+as pointer motion is.  What happens between two wl_touch.frame events
+reaches the guest as one report, with BTN_TOUCH held while any point is
+down, so that a guest sees fingers that move together move together; a
+point that goes down and up within one frame still gets a report of its
+own for its touch.  A cancel (the compositor taking the touches) lifts
+them all, as evdev has no cancel.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 87d1a1d870..5b331d1613 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -161,6 +161,19 @@ typedef struct WlOutputRef {
+     uint32_t global;
+ } WlOutputRef;
+ 
++/*
++ * A touch point: what is to be sent at the frame (what came of the point
++ * since the last), and whether the guest has a point down for it.
++ */
++typedef struct WlTouch {
++    WlWindow *win;
++    int32_t id;
++    bool down;
++    double x, y;
++    enum { TOUCH_NONE, TOUCH_BEGIN, TOUCH_UPDATE, TOUCH_END } pending;
++    bool sent;
++} WlTouch;
++
+ typedef struct WlFormat {
+     uint32_t format;
+     uint32_t pad;
+@@ -204,6 +217,7 @@ static struct {
+     struct wl_seat *seat;
+     struct wl_keyboard *keyboard;
+     struct wl_pointer *pointer;
++    struct wl_touch *touch;
+     GArray *outputs;        /* WlOutputRef */
+     QemuWayland *wl;
+ 
+@@ -220,6 +234,9 @@ static struct {
+     struct wl_surface *cursor_surface;
+     WlBuffer *cursor_buffer;
+ 
++    WlTouch touches[INPUT_EVENT_SLOTS_MAX];  /* by the guest's slot */
++    WlWindow *touching;   /* the window the guest's BTN_TOUCH is down on */
++
+     bool writing;
+     GPtrArray *windows;
+ } wld;
+@@ -1406,6 +1423,193 @@ static const struct wl_keyboard_listener keyboard_listener = {
+     .repeat_info = keyboard_repeat_info,
+ };
+ 
++/* ---- touch ------------------------------------------------------------ */
++
++static int touch_slot_of(int32_t id)
++{
++    for (int i = 0; i < INPUT_EVENT_SLOTS_MAX; i++) {
++        if (wld.touches[i].down && wld.touches[i].id == id) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* Queues slot's point (at its position, in window units) for the guest. */
++static void touch_queue(int slot, InputMultiTouchType type)
++{
++    WlWindow *win = wld.touches[slot].win;
++    int gw, gh;
++
++    /* (the slot is the contact's tracking id, as with QEMU's other UIs) */
++    qemu_input_queue_mtt(win->dcl.con, type, slot,
++                         type == INPUT_MULTI_TOUCH_TYPE_END ? -1 : slot);
++    if (type == INPUT_MULTI_TOUCH_TYPE_END || !win->width || !win->height) {
++        return;
++    }
++    gw = qemu_console_get_width(win->dcl.con, win->width);
++    gh = qemu_console_get_height(win->dcl.con, win->height);
++    qemu_input_queue_mtt_abs(win->dcl.con, INPUT_AXIS_X,
++                             wld.touches[slot].x * gw / win->width, 0, gw,
++                             slot, slot);
++    qemu_input_queue_mtt_abs(win->dcl.con, INPUT_AXIS_Y,
++                             wld.touches[slot].y * gh / win->height, 0, gh,
++                             slot, slot);
++}
++
++/*
++ * Sends what came of the points since the last frame as one report: the
++ * points that went down, moved or lifted (multi-touch protocol B: the
++ * others are as they were), and BTN_TOUCH while any is down.
++ */
++static void touch_send_frame(void)
++{
++    WlWindow *touching = NULL;
++    bool any = false;
++
++    for (int i = 0; i < INPUT_EVENT_SLOTS_MAX; i++) {
++        WlTouch *t = &wld.touches[i];
++
++        switch (t->pending) {
++        case TOUCH_BEGIN:
++            touch_queue(i, INPUT_MULTI_TOUCH_TYPE_BEGIN);
++            t->sent = true;
++            break;
++        case TOUCH_UPDATE:
++            if (t->sent) {
++                touch_queue(i, INPUT_MULTI_TOUCH_TYPE_UPDATE);
++            }
++            break;
++        case TOUCH_END:
++            if (t->sent) {
++                touch_queue(i, INPUT_MULTI_TOUCH_TYPE_END);
++                any = true;
++            }
++            t->sent = false;
++            t->down = false;
++            break;
++        case TOUCH_NONE:
++            break;
++        }
++        any |= t->pending != TOUCH_NONE;
++        t->pending = TOUCH_NONE;
++        if (t->sent) {
++            touching = t->win;
++        }
++    }
++    if (touching != wld.touching) {
++        if (wld.touching) {
++            qemu_input_queue_btn(wld.touching->dcl.con, INPUT_BUTTON_TOUCH,
++                                 false);
++        }
++        if (touching) {
++            qemu_input_queue_btn(touching->dcl.con, INPUT_BUTTON_TOUCH, true);
++        }
++        wld.touching = touching;
++        any = true;
++    }
++    if (any) {
++        qemu_input_event_sync();
++    }
++}
++
++static void touch_down(void *data, struct wl_touch *touch, uint32_t serial,
++                       uint32_t time, struct wl_surface *surface, int32_t id,
++                       wl_fixed_t x, wl_fixed_t y)
++{
++    WlWindow *win = window_of_surface(surface);
++
++    if (!win) {
++        return;
++    }
++    for (int i = 0; i < INPUT_EVENT_SLOTS_MAX; i++) {
++        WlTouch *t = &wld.touches[i];
++
++        if (!t->down && !t->sent && t->pending == TOUCH_NONE) {
++            t->win = win;
++            t->id = id;
++            t->down = true;
++            t->x = wl_fixed_to_double(x);
++            t->y = wl_fixed_to_double(y);
++            t->pending = TOUCH_BEGIN;
++            return;
++        }
++    }
++    /* more fingers than slots: the rest aren't seen */
++}
++
++static void touch_up(void *data, struct wl_touch *touch, uint32_t serial,
++                     uint32_t time, int32_t id)
++{
++    int slot = touch_slot_of(id);
++
++    if (slot < 0) {
++        return;
++    }
++    /* a point down and up within a frame: down in a report of its own */
++    if (wld.touches[slot].pending == TOUCH_BEGIN) {
++        touch_send_frame();
++    }
++    wld.touches[slot].pending = TOUCH_END;
++    wld.touches[slot].down = false;
++}
++
++static void touch_motion(void *data, struct wl_touch *touch, uint32_t time,
++                         int32_t id, wl_fixed_t x, wl_fixed_t y)
++{
++    int slot = touch_slot_of(id);
++
++    if (slot >= 0) {
++        wld.touches[slot].x = wl_fixed_to_double(x);
++        wld.touches[slot].y = wl_fixed_to_double(y);
++        if (wld.touches[slot].pending == TOUCH_NONE) {
++            wld.touches[slot].pending = TOUCH_UPDATE;
++        }
++    }
++}
++
++static void touch_frame(void *data, struct wl_touch *touch)
++{
++    touch_send_frame();
++}
++
++/*
++ * The compositor took the touch points (for a gesture of its own): to the
++ * guest, they lift (evdev has no cancel).
++ */
++static void touch_cancel(void *data, struct wl_touch *touch)
++{
++    for (int i = 0; i < INPUT_EVENT_SLOTS_MAX; i++) {
++        if (wld.touches[i].down || wld.touches[i].sent) {
++            wld.touches[i].pending = TOUCH_END;
++            wld.touches[i].down = false;
++        } else {
++            wld.touches[i].pending = TOUCH_NONE;
++        }
++    }
++    touch_send_frame();
++}
++
++static void touch_shape(void *data, struct wl_touch *touch, int32_t id,
++                        wl_fixed_t major, wl_fixed_t minor)
++{
++}
++
++static void touch_orientation(void *data, struct wl_touch *touch, int32_t id,
++                              wl_fixed_t orientation)
++{
++}
++
++static const struct wl_touch_listener touch_listener = {
++    .down = touch_down,
++    .up = touch_up,
++    .motion = touch_motion,
++    .frame = touch_frame,
++    .cancel = touch_cancel,
++    .shape = touch_shape,
++    .orientation = touch_orientation,
++};
++
+ static void seat_capabilities(void *data, struct wl_seat *seat,
+                               uint32_t caps)
+ {
+@@ -1425,6 +1629,14 @@ static void seat_capabilities(void *data, struct wl_seat *seat,
+         wld.keyboard = NULL;
+         wld.keyboard_focus = NULL;
+     }
++    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !wld.touch) {
++        wld.touch = wl_seat_get_touch(seat);
++        wl_touch_add_listener(wld.touch, &touch_listener, NULL);
++    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && wld.touch) {
++        touch_cancel(NULL, wld.touch);
++        wl_touch_release(wld.touch);
++        wld.touch = NULL;
++    }
+ }
+ 
+ static void seat_name(void *data, struct wl_seat *seat, const char *name)

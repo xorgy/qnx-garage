@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:35:16 -0500
+Subject: [PATCH] ui/input: add an input event for the host's lock key state
+
+A guest keeps its own Caps Lock, Num Lock and Scroll Lock state, which
+falls out of step with the host's whenever a lock key is pressed while
+another window has the keyboard: the guest then types capitals where
+the host's keyboard LED says it should not.
+
+Add a 'locks' InputEvent kind for the host keyboard's lock state, which
+UIs send with qemu_input_event_send_locks() when it changes, and only
+if a device takes it.  QMP's input-send-event can send it too.
+
+diff --git a/include/ui/input.h b/include/ui/input.h
+index 6591f42ed2..27843941a1 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -10,6 +10,7 @@
+ #define INPUT_EVENT_MASK_ABS   (1<<INPUT_EVENT_KIND_ABS)
+ #define INPUT_EVENT_MASK_MTT   (1<<INPUT_EVENT_KIND_MTT)
+ #define INPUT_EVENT_MASK_GESTURE (1 << INPUT_EVENT_KIND_GESTURE)
++#define INPUT_EVENT_MASK_LOCKS (1 << INPUT_EVENT_KIND_LOCKS)
+ 
+ #define INPUT_EVENT_ABS_MIN    0x0000
+ #define INPUT_EVENT_ABS_MAX    0x7FFF
+@@ -43,6 +44,7 @@ typedef struct QemuInputEvent {
+         InputMoveEvent abs;
+         InputMultiTouchEvent mtt;
+         InputGestureEvent gesture;
++        InputLocksEvent locks;
+     };
+ } QemuInputEvent;
+ 
+@@ -78,6 +80,9 @@ void qemu_input_event_send_key_sym(QemuConsole *src, unsigned int lnx,
+                                    bool down, uint32_t keysym,
+                                    uint32_t keycap);
+ void qemu_input_event_send_key_number(QemuConsole *src, int num, bool down);
++/* The host keyboard's lock state, for a keyboard that takes it. */
++void qemu_input_event_send_locks(QemuConsole *src, bool caps_lock,
++                                 bool num_lock, bool scroll_lock);
+ void qemu_input_event_send_key_delay(uint32_t delay_ms);
+ int qemu_input_key_number_to_qcode(unsigned int nr);
+ unsigned int qemu_input_key_number_to_linux(unsigned int nr);
+diff --git a/qapi/ui.json b/qapi/ui.json
+index 80b9b82afd..1eea887bce 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1168,6 +1168,26 @@
+               'scale'    : 'number',
+               'rotation' : 'number' } }
+ 
++##
++# @InputLocksEvent:
++#     The state of the host keyboard's lock keys, as the host's
++#     window system has it.  It lets a guest that keeps a lock state
++#     of its own follow changes made while it did not have the
++#     keyboard focus.
++#
++# @caps-lock: Caps Lock is on.
++#
++# @num-lock: Num Lock is on.
++#
++# @scroll-lock: Scroll Lock is on.
++#
++# Since: 11.2
++##
++{ 'struct'  : 'InputLocksEvent',
++  'data'  : { 'caps-lock'   : 'bool',
++              'num-lock'    : 'bool',
++              'scroll-lock' : 'bool' } }
++
+ ##
+ # @InputEventKind:
+ #
+@@ -1183,10 +1203,12 @@
+ #
+ # @gesture: a touchpad gesture input event (since 11.2)
+ #
++# @locks: the keyboard's lock state (since 11.2)
++#
+ # Since: 2.0
+ ##
+ { 'enum': 'InputEventKind',
+-  'data': [ 'key', 'btn', 'rel', 'abs', 'mtt', 'gesture' ] }
++  'data': [ 'key', 'btn', 'rel', 'abs', 'mtt', 'gesture', 'locks' ] }
+ 
+ ##
+ # @InputKeyEventWrapper:
+@@ -1238,6 +1260,16 @@
+ { 'struct': 'InputGestureEventWrapper',
+   'data': { 'data': 'InputGestureEvent' } }
+ 
++##
++# @InputLocksEventWrapper:
++#
++# @data: Keyboard lock state event
++#
++# Since: 11.2
++##
++{ 'struct': 'InputLocksEventWrapper',
++  'data': { 'data': 'InputLocksEvent' } }
++
+ ##
+ # @InputEvent:
+ #     Input event union.
+@@ -1254,7 +1286,8 @@
+               'rel'     : 'InputMoveEventWrapper',
+               'abs'     : 'InputMoveEventWrapper',
+               'mtt'     : 'InputMultiTouchEventWrapper',
+-              'gesture' : 'InputGestureEventWrapper' } }
++              'gesture' : 'InputGestureEventWrapper',
++              'locks'   : 'InputLocksEventWrapper' } }
+ 
+ ##
+ # @input-send-event:
+diff --git a/replay/replay-input.c b/replay/replay-input.c
+index 347143808e..5aad0c1d74 100644
+--- a/replay/replay-input.c
++++ b/replay/replay-input.c
+@@ -70,6 +70,11 @@ void replay_save_input_event(QemuInputEvent *evt)
+         replay_put_qword(double_bits(evt->gesture.scale));
+         replay_put_qword(double_bits(evt->gesture.rotation));
+         break;
++    case INPUT_EVENT_KIND_LOCKS:
++        replay_put_byte(evt->locks.caps_lock);
++        replay_put_byte(evt->locks.num_lock);
++        replay_put_byte(evt->locks.scroll_lock);
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+@@ -114,6 +119,11 @@ QemuInputEvent *replay_read_input_event(void)
+         evt->gesture.scale = bits_double(replay_get_qword());
+         evt->gesture.rotation = bits_double(replay_get_qword());
+         break;
++    case INPUT_EVENT_KIND_LOCKS:
++        evt->locks.caps_lock = replay_get_byte();
++        evt->locks.num_lock = replay_get_byte();
++        evt->locks.scroll_lock = replay_get_byte();
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+diff --git a/ui/input.c b/ui/input.c
+index e14b35e7a7..4eee8a590b 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -234,6 +234,10 @@ void qmp_input_send_event(const char *device,
+             evt.gesture = *qapi->u.gesture.data;
+             break;
+ 
++        case INPUT_EVENT_KIND_LOCKS:
++            evt.locks = *qapi->u.locks.data;
++            break;
++
+         default:
+             g_assert_not_reached();
+         }
+@@ -293,6 +297,10 @@ static void qemu_input_event_trace(QemuConsole *src, QemuInputEvent *evt)
+                                   lround(evt->gesture.scale * 1000),
+                                   lround(evt->gesture.rotation * 1000));
+         break;
++    case INPUT_EVENT_KIND_LOCKS:
++        trace_input_event_locks(idx, evt->locks.caps_lock,
++                                evt->locks.num_lock, evt->locks.scroll_lock);
++        break;
+     case INPUT_EVENT_KIND__MAX:
+         /* keep gcc happy */
+         break;
+@@ -519,6 +527,25 @@ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+     }
+ }
+ 
++void qemu_input_event_send_locks(QemuConsole *src, bool caps_lock,
++                                 bool num_lock, bool scroll_lock)
++{
++    QemuInputEvent evt = {
++        .type = INPUT_EVENT_KIND_LOCKS,
++        .locks = {
++            .caps_lock = caps_lock,
++            .num_lock = num_lock,
++            .scroll_lock = scroll_lock,
++        },
++    };
++
++    if (!qemu_input_find_handler(INPUT_EVENT_MASK_LOCKS, src)) {
++        return;
++    }
++    qemu_input_event_send(src, &evt);
++    qemu_input_event_sync();
++}
++
+ bool qemu_input_takes_gestures(const QemuConsole *con)
+ {
+     return qemu_input_find_handler(INPUT_EVENT_MASK_GESTURE, con) != NULL;
+diff --git a/ui/trace-events b/ui/trace-events
+index b0b1ca1bf4..5ecb8b123c 100644
+--- a/ui/trace-events
++++ b/ui/trace-events
+@@ -130,6 +130,7 @@ vnc_tight_zlib_init(void *state, int stream_id, const void *opaque) "VNC tight z
+ # input.c
+ input_event_key_qcode(int conidx, const char *qcode, bool down) "con %d, key qcode %s, down %d"
+ input_event_keysym(int conidx, uint32_t keysym, uint32_t keycap) "con %d, keysym 0x%x, cap 0x%x"
++input_event_locks(int conidx, bool caps, bool num, bool scroll) "con %d, caps lock %d, num lock %d, scroll lock %d"
+ input_event_btn(int conidx, const char *btn, bool down) "con %d, button %s, down %d"
+ input_event_rel(int conidx, const char *axis, int value) "con %d, axis %s, value %d"
+ input_event_abs(int conidx, const char *axis, int value) "con %d, axis %s, value 0x%x"

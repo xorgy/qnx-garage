@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:46:51 -0500
+Subject: [PATCH] vulkan/wsi: repeat Screen's display query after a signal
+
+A swapchain asks for the generation of the host's displays in the thread
+of the application, where a signal it handles ends the devctl with EINTR.
+The generation was then taken for 0, and the next check for a change: a
+linear swapchain could ask to be made again (VK_SUBOPTIMAL_KHR) though
+nothing had changed.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index 17f5fce03b9..bfbe514c829 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -229,7 +229,14 @@ host_generation(int fd)
+ {
+    struct virtgpu_qnx_display_info *info = malloc(sizeof(*info));
+    uint32_t generation = 0;
+-   if (info && !devctl(fd, DCMD_VIRTGPU_DISPLAY_INFO, info, sizeof(*info), NULL))
++   int ret = ENOMEM;
++   if (info) {
++      /* again if a signal interrupted it */
++      do {
++         ret = devctl(fd, DCMD_VIRTGPU_DISPLAY_INFO, info, sizeof(*info), NULL);
++      } while (ret == EINTR);
++   }
++   if (!ret)
+       generation = info->generation;
+    free(info);
+    return generation;

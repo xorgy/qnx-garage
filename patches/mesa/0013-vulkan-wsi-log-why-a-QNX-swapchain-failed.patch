@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:36:16 -0500
+Subject: [PATCH] vulkan/wsi: log why a QNX swapchain failed
+
+The errors that presents and acquires return say little: another process
+having the display, a lost window and an exhausted resource manager look
+alike.  Log the cause, once for each swapchain.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+index 4d67efedd87..e2887ab37fc 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_display.c
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -32,11 +32,13 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/cnd_monotonic.h"
+ #include "util/list.h"
++#include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/u_thread.h"
+ #include "virtio/qnx/virtgpu_qnx.h"
++#include "vk_enum_to_str.h"
+ #include "vk_format.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+@@ -1321,7 +1323,11 @@ wsi_qnx_present_thread(void *data)
+          continue;
+       }
+       if (result != VK_SUCCESS || err) {
+-         chain->status = result != VK_SUCCESS ? result : flip_error(err);
++         if (chain->status == VK_SUCCESS) {
++            mesa_loge("wsi: presenting to display %u failed: %s", flip.scanout,
++                      err ? strerror(err) : vk_Result_to_str(result));
++            chain->status = result != VK_SUCCESS ? result : flip_error(err);
++         }
+          image->state = WSI_QNX_IMAGE_IDLE;
+          u_cnd_monotonic_broadcast(&chain->cond);
+          continue;
+@@ -1415,8 +1421,11 @@ wsi_qnx_present_thread(void *data)
+       mtx_lock(&chain->mutex);
+       if (previous >= 0)
+          chain->images[previous].state = WSI_QNX_IMAGE_IDLE;
+-      if (err && err != ETIMEDOUT && err != EINTR && chain->status == VK_SUCCESS)
++      if (err && err != ETIMEDOUT && err != EINTR && chain->status == VK_SUCCESS) {
++         mesa_loge("wsi: waiting for a flip of display %u failed: %s",
++                   flip.scanout, strerror(err));
+          chain->status = flip_error(err);
++      }
+       if (image->present_id > chain->presented_id)
+          chain->presented_id = image->present_id;
+       u_cnd_monotonic_broadcast(&chain->cond);
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index 8acde70f51a..a28a7e22f02 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -38,9 +38,11 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/cnd_monotonic.h"
+ #include "util/list.h"
++#include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_thread.h"
+ #include "virtio/qnx/virtgpu_qnx.h"
++#include "vk_enum_to_str.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+ #include "vk_queue.h"
+@@ -763,9 +765,12 @@ wsi_screen_present_thread(void *data)
+ 
+       mtx_lock(&chain->mutex);
+       if (result != VK_SUCCESS || err) {
+-         if (chain->status == VK_SUCCESS)
++         if (chain->status == VK_SUCCESS) {
++            mesa_loge("wsi: presenting to a Screen window failed: %s",
++                      err ? strerror(err) : vk_Result_to_str(result));
+             chain->status =
+                result != VK_SUCCESS ? result : VK_ERROR_SURFACE_LOST_KHR;
++         }
+          image->state = WSI_SCREEN_IMAGE_FREE;
+          image->free_seq = ++chain->free_seq;
+       } else {
+@@ -846,6 +851,7 @@ wsi_screen_dequeue_thread(void *data)
+       screen_buffer_t buffer;
+       const int ret =
+          screen.dequeue_window_render_buffer(&buffer, chain->window, 0);
++      const int err = ret ? errno : 0;
+ 
+       /* A buffer this swapchain gave up with the window's buffers (to one
+        * that took them as they are) is that one's now.
+@@ -862,8 +868,11 @@ wsi_screen_dequeue_thread(void *data)
+       mtx_lock(&chain->mutex);
+       chain->in_dequeue = false;
+       if (ret) {
+-         if (!chain->stop && chain->status == VK_SUCCESS)
++         if (!chain->stop && chain->status == VK_SUCCESS) {
++            mesa_loge("wsi: taking buffers back from Screen failed: %s",
++                      strerror(err));
+             chain->status = VK_ERROR_SURFACE_LOST_KHR;
++         }
+          u_cnd_monotonic_broadcast(&chain->cond);
+          break;
+       }

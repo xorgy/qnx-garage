@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 13:34:34 -0500
+Subject: [PATCH] ui/wayland: resize with the guest, like a native client
+
+A native Wayland client answers each configure with a buffer of the new
+size in the same commit, so its window never shows a frame of another
+size, stretched or with gaps around it.  Do the same with the guest:
+tell it a new size at once (not after UI info's 100 ms), and ack the
+configure together with its first frame of that size, showing its frames
+of the old size at the old size meanwhile.  During a drag the compositor
+asks for sizes faster than the guest renders; keep the configures since
+the last ack, and take whichever one the guest's frame has.  A guest
+that doesn't follow within 100 ms gets its frame scaled to the window.
+
+Compositors may hold a window's commits back until it takes the size
+they asked for, so the guest's frame of the old size would wait for the
+device's draw fence timeout, and its frame of the new size, which is
+what lets the window take it, behind it.  The guest gets its frame back
+at the configure instead, and frames of the old size are paced by time
+until it follows.
+
+Trace events wayland_configure and wayland_resized show how quickly the
+guest follows.
+
+diff --git a/ui/trace-events b/ui/trace-events
+index 5ecb8b123c..bfd410dc75 100644
+--- a/ui/trace-events
++++ b/ui/trace-events
+@@ -17,6 +17,10 @@ displaychangelistener_register(void *dcl, const char *name) "%p [ %s ]"
+ displaychangelistener_unregister(void *dcl, const char *name) "%p [ %s ]"
+ ppm_save(int fd, void *image) "fd=%d image=%p"
+ 
++# wayland-display.c
++wayland_configure(int w, int h, int dw, int dh) "logical %dx%d, device %dx%d"
++wayland_resized(int w, int h, int64_t us, bool followed) "logical %dx%d after %" PRId64 " us, guest followed %d"
++
+ # gtk-egl.c
+ # gtk-gl-area.c
+ # gtk.c
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 03433984f1..29f26a3a13 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -40,6 +40,7 @@
+ #include "ui/input.h"
+ #include "ui/kbd-state.h"
+ #include "ui/wayland.h"
++#include "trace.h"
+ #ifdef CONFIG_OPENGL
+ #include "ui/egl-context.h"
+ #include "ui/egl-helpers.h"
+@@ -90,8 +91,34 @@ struct WlWindow {
+     struct wp_viewport *viewport;
+     struct wp_fractional_scale_v1 *fractional_scale;
+ 
+-    /* as configured, in logical pixels (0 before the first configure) */
++    /*
++     * The size shown, in logical pixels (0 before the first configure),
++     * and the one the compositor asked for last.  A resize waits for the
++     * guest's first frame of the new size (or RESIZE_TIMEOUT_MS), so that
++     * the window never shows a frame of another size, stretched or not.
++     */
+     int width, height;
++    int target_width, target_height;
++    bool resize_pending;
++    uint32_t resize_serial;
++    int64_t resize_start_ns;
++    /*
++     * The configures since the last ack, oldest first: during a drag the
++     * compositor asks for a new size faster than the guest renders, and
++     * the window takes whichever of them the guest's frame has.
++     */
++    struct {
++        uint32_t serial;
++        int width, height;
++    } configures[64];
++    int nconfigures;
++    QEMUTimer *resize_timer;
++    /*
++     * Lets the guest have its frames back during a resize: compositors may
++     * hold the window's commits back (showing a snapshot of it) until it
++     * takes the new size, which it can only do with the guest's next frame.
++     */
++    QEMUTimer *resize_draw_timer;
+     bool configured;
+     bool fullscreen;
+     uint32_t scale120;      /* device pixels per logical pixel, * 120 */
+@@ -434,6 +461,26 @@ static void window_check_drawn(WlWindow *win)
+     qemu_console_hw_gl_drawn(win->dcl.con);
+ }
+ 
++/*
++ * Lets the guest's fences signal without waiting for the compositor, as
++ * the device does after a while anyway.
++ */
++static void window_release_draw(WlWindow *win)
++{
++    timer_del(win->resize_draw_timer);
++    if (!win->draw_pending) {
++        return;
++    }
++    win->present_seq = 0;
++    win->draw_pending = false;
++    qemu_console_hw_gl_drawn(win->dcl.con);
++}
++
++static void window_resize_draw_timeout(void *opaque)
++{
++    window_release_draw(opaque);
++}
++
+ static void frame_free(WlFrame *f)
+ {
+     if (f->feedback) {
+@@ -510,13 +557,79 @@ static const struct wl_callback_listener frame_listener = {
+     .done = frame_done,
+ };
+ 
+-/* The window's size in device pixels. */
+-static void window_device_size(WlWindow *win, int *w, int *h)
++/* A size in logical pixels in device pixels. */
++static void window_device_size(WlWindow *win, int width, int height,
++                               int *w, int *h)
++{
++    *w = (width * win->scale120 + 60) / 120;
++    *h = (height * win->scale120 + 60) / 120;
++}
++
++/*
++ * How long a resize waits for the guest to follow (a guest that does
++ * follows well within it, even emulated) before the window shows the
++ * frame it has, scaled.
++ */
++#define RESIZE_TIMEOUT_MS 100
++
++/* How long a frame of the old size takes during a resize (a 60 Hz one) */
++#define RESIZE_FRAME_MS 16
++
++/* Takes the size the compositor asked for last. */
++static void window_apply_resize(WlWindow *win, bool followed)
+ {
+-    *w = (win->width * win->scale120 + 60) / 120;
+-    *h = (win->height * win->scale120 + 60) / 120;
++    if (!win->resize_pending) {
++        return;
++    }
++    xdg_surface_ack_configure(win->xdg_surface, win->resize_serial);
++    win->width = win->target_width;
++    win->height = win->target_height;
++    win->resize_pending = false;
++    win->nconfigures = 0;
++    timer_del(win->resize_timer);
++    timer_del(win->resize_draw_timer);
++    trace_wayland_resized(win->width, win->height,
++                          (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
++                           win->resize_start_ns) / 1000, followed);
+ }
+ 
++#ifdef CONFIG_OPENGL
++/*
++ * Takes the size of the latest configure whose size in device pixels is
++ * w x h, if any: the guest has rendered a frame for it.
++ */
++static bool window_follow_resize(WlWindow *win, int w, int h)
++{
++    for (int i = win->nconfigures - 1; i >= 0; i--) {
++        int cw, ch;
++
++        window_device_size(win, win->configures[i].width,
++                           win->configures[i].height, &cw, &ch);
++        if (cw != w || ch != h) {
++            continue;
++        }
++        if (i == win->nconfigures - 1) {
++            window_apply_resize(win, true);
++            return true;
++        }
++        /* an older one: the newer ones stay pending */
++        xdg_surface_ack_configure(win->xdg_surface,
++                                  win->configures[i].serial);
++        win->width = win->configures[i].width;
++        win->height = win->configures[i].height;
++        win->nconfigures -= i + 1;
++        memmove(win->configures, win->configures + i + 1,
++                win->nconfigures * sizeof(win->configures[0]));
++        trace_wayland_resized(win->width, win->height,
++                              (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
++                               win->resize_start_ns) / 1000, true);
++        win->resize_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        return true;
++    }
++    return false;
++}
++#endif
++
+ /*
+  * Commits buffer b, its area (x, y, w, h) shown on the whole window, and
+  * asks to hear when the compositor shows it.
+@@ -624,11 +737,11 @@ static void window_update_ui_info(WlWindow *win)
+     QemuWaylandOutput out;
+     int w, h;
+ 
+-    if (!win->configured || !win->width || !win->height ||
++    if (!win->configured || !win->target_width || !win->target_height ||
+         !qemu_console_ui_info_supported(win->dcl.con)) {
+         return;
+     }
+-    window_device_size(win, &w, &h);
++    window_device_size(win, win->target_width, win->target_height, &w, &h);
+     info.width = w;
+     info.height = h;
+     if (win->output &&
+@@ -638,7 +751,8 @@ static void window_update_ui_info(WlWindow *win)
+         /* guest pixels are device pixels once the guest follows */
+         qemu_wayland_output_physical_info(&out, 1.0, &info);
+     }
+-    qemu_console_set_ui_info(win->dcl.con, &info, true);
++    /* at once: the guest follows the window as it changes */
++    qemu_console_set_ui_info(win->dcl.con, &info, false);
+ }
+ 
+ static void outputs_changed(void *opaque)
+@@ -710,32 +824,95 @@ static const struct wp_fractional_scale_v1_listener scale_listener = {
+     .preferred_scale = fractional_scale_preferred,
+ };
+ 
+-static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
+-                                  uint32_t serial)
++/* Shows the frame there is (again), at the size the window has now. */
++static void window_show_current(WlWindow *win)
+ {
+-    WlWindow *win = data;
+-    bool first = !win->configured;
+-
+-    xdg_surface_ack_configure(xdg_surface, serial);
+-    win->configured = true;
+-    if (!win->width || !win->height) {
+-        /* the compositor leaves it to us: the guest's size */
+-        int w = win->ds ? surface_width(win->ds) : 640;
+-        int h = win->ds ? surface_height(win->ds) : 480;
+-        win->width = MAX((w * 120 + win->scale120 / 2) / win->scale120, 1);
+-        win->height = MAX((h * 120 + win->scale120 / 2) / win->scale120, 1);
+-    }
+-    window_update_ui_info(win);
+-
+-    /* show what there is, at the new size */
+     if (win->scanout && win->attached && win->attached->dmabuf) {
+         QemuDmaBuf *d = win->attached->dmabuf;
+         window_commit(win, win->attached, qemu_dmabuf_get_x(d),
+                       qemu_dmabuf_get_y(d), qemu_dmabuf_get_width(d),
+                       qemu_dmabuf_get_height(d), qemu_dmabuf_get_y0_top(d));
+-    } else if (first || !win->scanout) {
++    } else if (!win->scanout) {
+         win->ds_dirty = true;
+         window_present_shm(win);
++    } else {
++        wl_surface_commit(win->surface);
++        wl_flush();
++    }
++}
++
++static void window_resize_timeout(void *opaque)
++{
++    WlWindow *win = opaque;
++
++    /* the guest is slow to follow: show what it has, scaled */
++    window_apply_resize(win, false);
++    window_show_current(win);
++}
++
++static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
++                                  uint32_t serial)
++{
++    WlWindow *win = data;
++    int w, h;
++
++    if (!win->target_width || !win->target_height) {
++        /* the compositor leaves the size to us: the guest's */
++        int gw = win->ds ? surface_width(win->ds) : 640;
++        int gh = win->ds ? surface_height(win->ds) : 480;
++        win->target_width = MAX((gw * 120 + win->scale120 / 2) /
++                                win->scale120, 1);
++        win->target_height = MAX((gh * 120 + win->scale120 / 2) /
++                                 win->scale120, 1);
++    }
++    window_device_size(win, win->target_width, win->target_height, &w, &h);
++    trace_wayland_configure(win->target_width, win->target_height, w, h);
++
++    win->resize_serial = serial;
++    if (!win->configured || !win->scanout ||
++        (win->target_width == win->width &&
++         win->target_height == win->height)) {
++        /* nothing to wait for */
++        if (!win->resize_pending) {
++            win->resize_pending = true;
++            win->resize_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        }
++        window_apply_resize(win, true);
++        win->configured = true;
++        window_update_ui_info(win);
++        window_show_current(win);
++        return;
++    }
++
++    /*
++     * A new size: the guest hears of it now, and the window takes it with
++     * the guest's first frame of that size.  Frames of the old size keep
++     * coming meanwhile, at the old size.
++     */
++    if (!win->resize_pending) {
++        win->resize_pending = true;
++        win->resize_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        /* the guest gets this long from the start, however long a drag */
++        timer_mod(win->resize_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + RESIZE_TIMEOUT_MS);
++    }
++    if (win->nconfigures == ARRAY_SIZE(win->configures)) {
++        memmove(win->configures, win->configures + 1,
++                (win->nconfigures - 1) * sizeof(win->configures[0]));
++        win->nconfigures--;
++    }
++    win->configures[win->nconfigures].serial = serial;
++    win->configures[win->nconfigures].width = win->target_width;
++    win->configures[win->nconfigures].height = win->target_height;
++    win->nconfigures++;
++    window_update_ui_info(win);
++    /*
++     * The frame the guest waits on may not be shown until the window takes
++     * the new size: the guest is to render that one now.  (One of the old
++     * size since is paced by its timer.)
++     */
++    if (!timer_pending(win->resize_draw_timer)) {
++        window_release_draw(win);
+     }
+ }
+ 
+@@ -757,8 +934,8 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel,
+         }
+     }
+     if (width > 0 && height > 0) {
+-        win->width = width;
+-        win->height = height;
++        win->target_width = width;
++        win->target_height = height;
+     }
+ }
+ 
+@@ -803,6 +980,10 @@ static void window_create(WlWindow *win)
+     win->scale120 = 120;
+     win->buffer_scale = 1;
+     win->dmabuf_buffers = g_hash_table_new(NULL, NULL);
++    win->resize_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                     window_resize_timeout, win);
++    win->resize_draw_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                          window_resize_draw_timeout, win);
+     win->surface = wl_compositor_create_surface(wld.compositor);
+     wl_surface_add_listener(win->surface, &surface_listener, win);
+     if (wld.viewporter) {
+@@ -1383,6 +1564,14 @@ static void wl_scanout_flush(DisplayChangeListener *dcl, uint32_t x,
+                        qemu_egl_rn_ctx);
+         glFinish();
+     }
++    if (win->resize_pending &&
++        window_follow_resize(win, qemu_dmabuf_get_width(d),
++                             qemu_dmabuf_get_height(d)) &&
++        win->resize_pending) {
++        /* still behind: give the guest another while */
++        timer_mod(win->resize_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + RESIZE_TIMEOUT_MS);
++    }
+     b = g_hash_table_lookup(win->dmabuf_buffers, d);
+     if (!b) {
+         b = buffer_new_dmabuf(win, d);
+@@ -1404,6 +1593,12 @@ static void wl_scanout_flush(DisplayChangeListener *dcl, uint32_t x,
+     if (qemu_dmabuf_get_allow_fences(d)) {
+         win->draw_pending = true;
+         qemu_console_set_gl_draw_pending(dcl->con, true);
++        if (win->resize_pending) {
++            /* a frame of the old size: paced by time until the guest follows */
++            timer_mod(win->resize_draw_timer,
++                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                      RESIZE_FRAME_MS);
++        }
+     }
+ }
+ 

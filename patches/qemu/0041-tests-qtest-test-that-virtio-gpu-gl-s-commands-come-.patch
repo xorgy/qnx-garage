@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:41:56 -0500
+Subject: [PATCH] tests/qtest: test that virtio-gpu-gl's commands come back
+
+Commands for a context that can't be created or is destroyed, a fenced
+unmap of a blob, and those queued right after a reset.  Where there is no
+GPU, or no Venus, the tests are skipped.
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index c628a05d8b..da87a1ab0a 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3005,6 +3005,7 @@ F: include/hw/virtio/virtio-gpu.h
+ F: docs/system/devices/virtio/virtio-gpu.rst
+ F: tests/functional/aarch64/test_virt_gpu.py
+ F: tests/functional/x86_64/test_virtio_gpu.py
++F: tests/qtest/virtio-gpu-gl-test.c
+ 
+ vhost-user-blk
+ M: Raphael Norwitz <rnorwitz@nvidia.com>
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ff4bf9528a..d658cdbf10 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -59,6 +59,9 @@ qtests_filter = \
+ qtests_i386 = \
+   (slirp.found() ? ['pxe-test'] : []) + \
+   qtests_filter + \
++  (virgl.found() and opengl.found() and                                                     \
++   config_all_devices.has_key('CONFIG_VIRTIO_PCI') and                                      \
++   config_all_devices.has_key('CONFIG_Q35') ? ['virtio-gpu-gl-test'] : []) +                \
+   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') and have_tools ? ['ahci-test'] : []) +    \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') ? ['tco-test'] : []) +                    \
+diff --git a/tests/qtest/virtio-gpu-gl-test.c b/tests/qtest/virtio-gpu-gl-test.c
+new file mode 100644
+index 0000000000..665124923f
+--- /dev/null
++++ b/tests/qtest/virtio-gpu-gl-test.c
+@@ -0,0 +1,343 @@
++/*
++ * QTest testcase for virtio-gpu-gl: commands come back, whatever happens
++ * to the context, blob or device they are about
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++#include "libqos/malloc-pc.h"
++#include "libqos/pci-pc.h"
++#include "libqos/virtio-pci.h"
++#include "standard-headers/linux/virtio_config.h"
++#include "standard-headers/linux/virtio_gpu.h"
++#include "standard-headers/linux/virtio_ids.h"
++
++#define TIMEOUT_US (10 * 1000 * 1000)
++#define NFENCES    32
++#define BLOB_SIZE  0x10000
++
++#define HOSTMEM_BAR 4
++
++typedef struct GpuTest {
++    QTestState *qts;
++    QPCIBus *bus;
++    QGuestAllocator alloc;
++    QVirtioPCIDevice *dev;
++    QVirtQueue *vq;
++} GpuTest;
++
++typedef struct Command {
++    uint32_t head;
++    uint64_t resp;
++    bool done;
++} Command;
++
++static void find_gpu(QPCIDevice *dev, int devfn, void *data)
++{
++    *(int *)data = devfn;
++    g_free(dev);
++}
++
++/* Resets the device, and brings it up. */
++static void gpu_init(GpuTest *t)
++{
++    QVirtioDevice *vdev = &t->dev->vdev;
++
++    qvirtio_start_device(vdev);
++    qvirtio_set_features(vdev, qvirtio_get_features(vdev) &
++                         ((1ull << VIRTIO_F_VERSION_1) |
++                          (1ull << VIRTIO_GPU_F_VIRGL) |
++                          (1ull << VIRTIO_GPU_F_RESOURCE_BLOB) |
++                          (1ull << VIRTIO_GPU_F_CONTEXT_INIT)));
++    t->vq = qvirtqueue_setup(vdev, &t->alloc, 0);
++    qvirtio_set_driver_ok(vdev);
++}
++
++static bool gpu_start(GpuTest *t)
++{
++    QPCIAddress addr = { .devfn = -1 };
++
++    if (access("/dev/dri/renderD128", R_OK | W_OK)) {
++        g_test_skip("no GPU to render with");
++        return false;
++    }
++    t->qts = qtest_init("-M q35 -nodefaults -display egl-headless "
++                        "-device virtio-gpu-gl-pci,blob=on,hostmem=64M,"
++                        "venus=on");
++    pc_alloc_init(&t->alloc, t->qts, 0);
++    t->bus = qpci_new_pc(t->qts, &t->alloc);
++    qpci_device_foreach(t->bus, 0x1af4, 0x1040 + VIRTIO_ID_GPU, find_gpu,
++                        &addr.devfn);
++    g_assert_cmpint(addr.devfn, >=, 0);
++    t->dev = virtio_pci_new(t->bus, &addr);
++    g_assert_nonnull(t->dev);
++    qvirtio_pci_device_enable(t->dev);
++    /* where blobs are mapped, or their memory regions go at once */
++    qpci_iomap(t->dev->pdev, HOSTMEM_BAR, NULL);
++    gpu_init(t);
++    return true;
++}
++
++static void gpu_stop(GpuTest *t)
++{
++    qvirtqueue_cleanup(t->dev->vdev.bus, t->vq, &t->alloc);
++    qvirtio_pci_device_disable(t->dev);
++    g_free(t->dev);
++    qpci_free_pc(t->bus);
++    alloc_destroy(&t->alloc);
++    qtest_quit(t->qts);
++}
++
++/* Puts a command on the queue, for a later gpu_kick(). */
++static Command gpu_queue(GpuTest *t, const void *req, size_t size)
++{
++    uint64_t addr = guest_alloc(&t->alloc, size);
++    Command c = {
++        .resp = guest_alloc(&t->alloc, sizeof(struct virtio_gpu_ctrl_hdr)),
++    };
++    uint16_t idx;
++
++    qtest_memwrite(t->qts, addr, req, size);
++    qtest_memset(t->qts, c.resp, 0, sizeof(struct virtio_gpu_ctrl_hdr));
++    c.head = qvirtqueue_add(t->qts, t->vq, addr, size, false, true);
++    qvirtqueue_add(t->qts, t->vq, c.resp, sizeof(struct virtio_gpu_ctrl_hdr),
++                   true, false);
++    idx = qtest_readw(t->qts, t->vq->avail + 2);
++    qtest_writew(t->qts, t->vq->avail + 4 + 2 * (idx % t->vq->size), c.head);
++    qtest_writew(t->qts, t->vq->avail + 2, idx + 1);
++    return c;
++}
++
++static void gpu_kick(GpuTest *t)
++{
++    t->dev->vdev.bus->virtqueue_kick(&t->dev->vdev, t->vq);
++}
++
++/* Waits for the device to answer all of the commands, in any order. */
++static void gpu_wait(GpuTest *t, Command *c, unsigned count)
++{
++    gint64 end = g_get_monotonic_time() + TIMEOUT_US;
++    unsigned left = count;
++
++    while (left) {
++        uint32_t head;
++
++        if (!qvirtqueue_get_buf(t->qts, t->vq, &head, NULL)) {
++            g_assert_cmpint(g_get_monotonic_time(), <, end);
++            g_usleep(1000);
++            continue;
++        }
++        for (unsigned i = 0; i < count; i++) {
++            if (c[i].head == head && !c[i].done) {
++                c[i].done = true;
++                left--;
++                break;
++            }
++        }
++    }
++}
++
++static struct virtio_gpu_ctrl_hdr gpu_resp(GpuTest *t, Command *c)
++{
++    struct virtio_gpu_ctrl_hdr hdr;
++
++    qtest_memread(t->qts, c->resp, &hdr, sizeof(hdr));
++    return hdr;
++}
++
++static Command queue_ctx_create(GpuTest *t, uint32_t ctx_id, uint32_t capset)
++{
++    struct virtio_gpu_ctx_create cmd = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_CREATE),
++        .hdr.ctx_id = cpu_to_le32(ctx_id),
++        .context_init = cpu_to_le32(capset),
++    };
++
++    return gpu_queue(t, &cmd, sizeof(cmd));
++}
++
++/* Nothing to execute, but a fence on the context's ring. */
++static Command queue_fence(GpuTest *t, uint32_t ctx_id, uint8_t ring,
++                           uint64_t fence_id)
++{
++    struct virtio_gpu_cmd_submit cmd = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_SUBMIT_3D),
++        .hdr.flags = cpu_to_le32(VIRTIO_GPU_FLAG_FENCE |
++                                 VIRTIO_GPU_FLAG_INFO_RING_IDX),
++        .hdr.fence_id = cpu_to_le64(fence_id),
++        .hdr.ctx_id = cpu_to_le32(ctx_id),
++        .hdr.ring_idx = ring,
++    };
++
++    return gpu_queue(t, &cmd, sizeof(cmd));
++}
++
++/* Runs a command by itself; returns the response's type. */
++static uint32_t gpu_run(GpuTest *t, const void *req, size_t size)
++{
++    Command c = gpu_queue(t, req, size);
++
++    gpu_kick(t);
++    gpu_wait(t, &c, 1);
++    return le32_to_cpu(gpu_resp(t, &c).type);
++}
++
++/* Makes Venus context 1, or skips the test. */
++static bool venus_start(GpuTest *t)
++{
++    Command c = queue_ctx_create(t, 1, VIRTIO_GPU_CAPSET_VENUS);
++
++    gpu_kick(t);
++    gpu_wait(t, &c, 1);
++    if (le32_to_cpu(gpu_resp(t, &c).type) != VIRTIO_GPU_RESP_OK_NODATA) {
++        g_test_skip("no Venus contexts");
++        return false;
++    }
++    return true;
++}
++
++/* Makes blob 1 of the context (shared memory), and maps it. */
++static void blob_create_mapped(GpuTest *t)
++{
++    struct virtio_gpu_resource_create_blob create = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB),
++        .hdr.ctx_id = cpu_to_le32(1),
++        .resource_id = cpu_to_le32(1),
++        .blob_mem = cpu_to_le32(VIRTIO_GPU_BLOB_MEM_HOST3D),
++        .blob_flags = cpu_to_le32(VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE),
++        .size = cpu_to_le64(BLOB_SIZE),
++    };
++    struct virtio_gpu_resource_map_blob map = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB),
++        .resource_id = cpu_to_le32(1),
++    };
++
++    g_assert_cmphex(gpu_run(t, &create, sizeof(create)), ==,
++                    VIRTIO_GPU_RESP_OK_NODATA);
++    g_assert_cmphex(gpu_run(t, &map, sizeof(map)), ==,
++                    VIRTIO_GPU_RESP_OK_MAP_INFO);
++}
++
++static void test_no_context(void)
++{
++    GpuTest t = { 0 };
++    struct virtio_gpu_ctrl_hdr hdr;
++    Command c;
++
++    if (!gpu_start(&t)) {
++        return;
++    }
++
++    /* a context of no known kind */
++    c = queue_ctx_create(&t, 1, 63);
++    gpu_kick(&t);
++    gpu_wait(&t, &c, 1);
++    hdr = gpu_resp(&t, &c);
++    g_assert_cmphex(le32_to_cpu(hdr.type), ==, VIRTIO_GPU_RESP_ERR_UNSPEC);
++
++    /* a fence that can't be made still answers */
++    c = queue_fence(&t, 1, 1, 77);
++    gpu_kick(&t);
++    gpu_wait(&t, &c, 1);
++    hdr = gpu_resp(&t, &c);
++    g_assert_cmphex(le32_to_cpu(hdr.type), ==, VIRTIO_GPU_RESP_ERR_UNSPEC);
++    g_assert_cmphex(le32_to_cpu(hdr.flags) & VIRTIO_GPU_FLAG_FENCE, !=, 0);
++    g_assert_cmpuint(le64_to_cpu(hdr.fence_id), ==, 77);
++
++    gpu_stop(&t);
++}
++
++static void test_context_destroy(void)
++{
++    GpuTest t = { 0 };
++    struct virtio_gpu_ctx_destroy destroy = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_DESTROY),
++        .hdr.ctx_id = cpu_to_le32(1),
++    };
++    Command c[NFENCES + 1];
++
++    if (!gpu_start(&t)) {
++        return;
++    }
++
++    if (!venus_start(&t)) {
++        gpu_stop(&t);
++        return;
++    }
++
++    /* the context goes with its fences under way: they all come back */
++    for (int i = 0; i < NFENCES; i++) {
++        c[i] = queue_fence(&t, 1, 0, i + 1);
++    }
++    c[NFENCES] = gpu_queue(&t, &destroy, sizeof(destroy));
++    gpu_kick(&t);
++    gpu_wait(&t, c, NFENCES + 1);
++
++    gpu_stop(&t);
++}
++
++static void test_unmap_fenced(void)
++{
++    GpuTest t = { 0 };
++    struct virtio_gpu_resource_unmap_blob unmap = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB),
++        .hdr.flags = cpu_to_le32(VIRTIO_GPU_FLAG_FENCE),
++        .hdr.fence_id = cpu_to_le64(1),
++        .resource_id = cpu_to_le32(1),
++    };
++    struct virtio_gpu_resource_map_blob map = {
++        .hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB),
++        .resource_id = cpu_to_le32(1),
++        .offset = cpu_to_le64(BLOB_SIZE),
++    };
++
++    if (!gpu_start(&t)) {
++        return;
++    }
++    if (venus_start(&t)) {
++        blob_create_mapped(&t);
++        g_assert_cmphex(gpu_run(&t, &unmap, sizeof(unmap)), ==,
++                        VIRTIO_GPU_RESP_OK_NODATA);
++        /* it is unmapped: it can be mapped elsewhere */
++        g_assert_cmphex(gpu_run(&t, &map, sizeof(map)), ==,
++                        VIRTIO_GPU_RESP_OK_MAP_INFO);
++    }
++    gpu_stop(&t);
++}
++
++static void test_reset_mapped(void)
++{
++    GpuTest t = { 0 };
++    struct virtio_gpu_ctrl_hdr info = {
++        .type = cpu_to_le32(VIRTIO_GPU_CMD_GET_DISPLAY_INFO),
++    };
++
++    if (!gpu_start(&t)) {
++        return;
++    }
++    if (venus_start(&t)) {
++        blob_create_mapped(&t);
++        /* a driver that starts over at once, the blob still mapped */
++        qvirtqueue_cleanup(t.dev->vdev.bus, t.vq, &t.alloc);
++        gpu_init(&t);
++        g_assert_cmphex(gpu_run(&t, &info, sizeof(info)), ==,
++                        VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
++    }
++    gpu_stop(&t);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (qtest_has_device("virtio-gpu-gl-pci")) {
++        qtest_add_func("/virtio-gpu-gl/no-context", test_no_context);
++        qtest_add_func("/virtio-gpu-gl/context-destroy", test_context_destroy);
++        qtest_add_func("/virtio-gpu-gl/unmap-fenced", test_unmap_fenced);
++        qtest_add_func("/virtio-gpu-gl/reset-mapped", test_reset_mapped);
++    }
++    return g_test_run();
++}

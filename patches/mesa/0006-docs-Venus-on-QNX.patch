@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:20 -0500
+Subject: [PATCH] docs: Venus on QNX
+
+How to build Venus for QNX, what it needs in the guest (devg-virtgpu)
+and of the host, and what each WSI needs, and VN_QNX_DEVICE.
+
+diff --git a/docs/drivers/venus.rst b/docs/drivers/venus.rst
+index 12aaaef84e2..e9760c4a84f 100644
+--- a/docs/drivers/venus.rst
++++ b/docs/drivers/venus.rst
+@@ -20,6 +20,11 @@ The Venus renderer requires
+    - :ext:`VK_EXT_external_memory_dma_buf`
+    - :ext:`VK_EXT_image_drm_format_modifier`
+    - :ext:`VK_EXT_queue_family_foreign`
++- QNX platform
++   - Vulkan 1.1
++   - :ext:`VK_EXT_external_memory_dma_buf`
++   - :ext:`VK_EXT_image_drm_format_modifier`
++   - :ext:`VK_EXT_queue_family_foreign`
+ 
+ from the host driver.  However, it violates the spec and relies on
+ implementation-defined behaviors to support ``vkMapMemory`` (see `below
+@@ -54,7 +59,8 @@ The Venus driver requires supports for
+ - ``VIRTGPU_PARAM_HOST_VISIBLE``
+ - ``VIRTGPU_PARAM_CONTEXT_INIT``
+ 
+-from the virtio-gpu kernel driver, unless vtest is used.  That usually means
++from the virtio-gpu kernel driver, unless vtest is used (on QNX, see `below
++<#qnx>`__).  That usually means
+ the guest kernel should be at least 5.16 or have the parameters back ported,
+ paired with hypervisors such as `crosvm <https://crosvm.dev>`__, or `QEMU
+ <https://www.qemu.org>`__.
+@@ -170,6 +176,111 @@ Venus isn't supported in the upstream Cuttlefish yet, for ``venus_guest_angle``
+ mode used in Mesa CI against Android 16 AOSP, the instruction is
+ `here <https://gitlab.freedesktop.org/gfx-ci/android/aosp-manifest/-/blob/android16-release+venus/README.md>`__.
+ 
++QNX
++---
++
++On QNX 8.0, Venus talks to devg-virtgpu, a virtio-gpu resource manager from
++the qnx-garage project, through the device it serves, ``/dev/virtgpu0``
++(:envvar:`VN_QNX_DEVICE` names another).  devg-virtgpu offers what the
++virtio-gpu kernel driver offers on Linux, and needs the same of the device:
++3D, blob resources, context initialization, a host visible region, and the
++Venus capset.  A QEMU started as `above <#qemu>`__ (``virtio-gpu-gl`` with
++``hostmem``, ``blob=true`` and ``venus=true``) provides them.
++``src/virtio/qnx/virtgpu_qnx.h`` is a copy of devg-virtgpu's interface.
++
++To build, source ``qnxsdp-env.sh`` from the QNX SDP, which puts its compilers
++on the path and sets ``QNX_TARGET``.  Meson takes the SDP's target directory
++from a cross file of its own, given ahead of the one for the architecture:
++
++.. code-block:: sh
++
++    $ printf "[constants]\nqnx_target = '%s'\n" "$QNX_TARGET" > sdp.ini
++    $ meson setup build-qnx --cross-file sdp.ini --cross-file qnx-x86_64.ini
++    $ meson compile -C build-qnx
++
++with ``qnx-x86_64.ini`` like this one (qnx-garage keeps it, and the one for
++aarch64, as ``cross/x86_64-qnx800.ini`` and ``cross/aarch64-qnx800.ini``):
++
++.. code-block:: ini
++
++    [binaries]
++    c = 'ntox86_64-gcc'
++    cpp = 'ntox86_64-g++'
++    ar = 'ntox86_64-ar'
++    strip = 'ntox86_64-strip'
++    nm = 'ntox86_64-nm'
++    objcopy = 'ntox86_64-objcopy'
++    pkg-config = 'pkg-config'
++
++    [properties]
++    sys_root = qnx_target
++    pkg_config_libdir = [qnx_target / 'x86_64/usr/lib/pkgconfig', qnx_target / 'usr/lib/pkgconfig']
++
++    [built-in options]
++    # Mesa adds this to its own compiler flags, but meson's configuration
++    # checks only see it from here.
++    c_args = ['-D_QNX_SOURCE']
++    cpp_args = ['-D_QNX_SOURCE']
++
++    [host_machine]
++    system = 'qnx'
++    kernel = 'qnx'
++    cpu_family = 'x86_64'
++    cpu = 'x86_64'
++    endian = 'little'
++
++For aarch64, use the ``ntoaarch64-`` tools, ``aarch64le`` instead of
++``x86_64`` in ``pkg_config_libdir``, ``aarch64`` as ``cpu_family`` and
++``cpu``, and link with the shared libgcc: QNX's C library refers to helpers
++that the static libgcc hides, which breaks meson's library checks.
++
++.. code-block:: ini
++
++    [built-in options]
++    c_link_args = ['-shared-libgcc']
++    cpp_link_args = ['-shared-libgcc']
++
++On QNX, the defaults are Venus as the only Vulkan driver, no Gallium drivers
++and no window system platforms, so that no options are needed.  The build
++gives ``libvulkan_virtio.so`` and its manifest, ``virtio_icd.x86_64.json``.
++qnx-garage's documentation covers running a QNX guest on QEMU, deploying
++Venus to it, and its Vulkan tests.
++
++QNX's own ``libvulkan.so.1`` finds drivers only through a running Screen
++server, from ``vk-icds`` in Screen's ``graphics.conf``, and ignores
++:envvar:`VK_DRIVER_FILES`.  Without Screen, the Khronos Vulkan loader built
++for QNX finds drivers as it does on Linux.
++
++Venus on QNX supports two WSI platforms:
++
++- :ext:`VK_KHR_display` shows images on devg-virtgpu's scanouts.  Each
++  scanout is a display with one plane, whose modes come from the host's
++  EDID, the preferred one first.  When the host's display changes (its
++  window is resized, say), the preferred mode follows, and swapchains of
++  another size return ``VK_SUBOPTIMAL_KHR``.  Swapchain images are copied
++  to linear buffers that the host scans out, or, when the host scans out a
++  tiled layout the GPU renders to, rendered in that layout and shown as
++  they are (``MESA_VK_WSI_DEBUG=buffer`` always copies).  One process at a
++  time shows on a display; swapchains of others get
++  ``VK_ERROR_SURFACE_LOST_KHR``.  :ext:`VK_EXT_display_surface_counter`
++  and :ext:`VK_EXT_acquire_drm_display` are not supported.
++- :ext:`VK_QNX_screen_surface` shows images in QNX Screen windows.  It
++  needs Screen running on devg-virtgpu, with an allocator that makes window
++  buffers from devg-virtgpu's blobs and gives clients the file descriptor
++  of their memory (``WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD``), such as
++  qnx-garage's Screen modules.  Swapchain images are the window's own
++  buffers, imported as dma-bufs, and the window is set up for the display
++  (``SCREEN_USAGE_DISPLAY``), so that Screen shows them as they are where
++  the window covers the display.  ``libscreen.so.1`` is loaded at run
++  time.
++
++On the same Screen, :ext:`VK_QNX_external_memory_screen_buffer` imports
++Screen buffers as the memory of dedicated images, in RGB formats only (no
++external formats).
++
++There are no sync files on QNX, so no external semaphores or fences.  A
++dma-buf is a file of a devg-virtgpu blob, which other processes import.
++
+ Optional Requirements
+ ---------------------
+ 
+diff --git a/docs/envvars.rst b/docs/envvars.rst
+index a243f7a4cf6..e3316d85cf5 100644
+--- a/docs/envvars.rst
++++ b/docs/envvars.rst
+@@ -1489,6 +1489,14 @@ V3D/V3DV driver environment variables
+    if set, determines the maximum size (in Mb) of the cache with free BOs that
+    can be reused in v3dv. Default value is 64Mb.
+ 
++Venus driver environment variables
++----------------------------------
++
++.. envvar:: VN_QNX_DEVICE
++
++   on QNX, the path of the devg-virtgpu device to use. Default value is
++   ``/dev/virtgpu0``.
++
+ .. _radv env-vars:
+ 
+ RADV driver environment variables

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] ui/wayland: let go of keys and buttons when their device goes
+
+A pointer that leaves the window with a button down (the compositor moves
+the window, or locks the screen) is never reported to release it there,
+and a two-finger scroll does not end either: the guest kept dragging, or
+had fingers on its touchpad, until the next click or gesture.  And a seat
+that loses its keyboard or pointer, when the device is unplugged or on a
+switch of virtual terminals, sends no leave event at all: keys stayed
+down, and the pointer grab kept to a pointer that no longer exists.
+
+Release what is down whenever the focus goes, for either reason, and end
+the grab with the pointer.  Releases of buttons the guest did not see
+pressed no longer go to it.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index bee27ea058..2541371db2 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -244,6 +244,7 @@ static struct {
+     WlWindow *pointer_focus;
+     uint32_t pointer_serial;
+     double pointer_x, pointer_y;
++    uint32_t buttons;        /* those down for the guest, by InputButton */
+     double axis_v, axis_h;   /* scrolling not yet sent as wheel clicks */
+     bool axis_discrete;
+     /*
+@@ -1248,10 +1249,37 @@ static void pointer_enter(void *data, struct wl_pointer *pointer,
+     }
+ }
+ 
++/*
++ * The pointer left, or is gone: what it holds down won't be released here,
++ * so it is now.
++ */
++static void pointer_unfocus(void)
++{
++    WlWindow *win = wld.pointer_focus;
++
++    wld.pointer_focus = NULL;
++    if (!win) {
++        return;
++    }
++    for (int btn = 0; btn < INPUT_BUTTON__MAX; btn++) {
++        if (wld.buttons & BIT(btn)) {
++            qemu_input_queue_btn(win->dcl.con, btn, false);
++        }
++    }
++    wld.buttons = 0;
++    if (wld.finger_scrolling) {
++        qemu_input_queue_gesture(win->dcl.con, INPUT_GESTURE_TYPE_SCROLL_END,
++                                 0, 0, 1, 0);
++        wld.finger_scrolling = false;
++    }
++    wld.axis_v = wld.axis_h = 0;
++    qemu_input_event_sync();
++}
++
+ static void pointer_leave(void *data, struct wl_pointer *pointer,
+                           uint32_t serial, struct wl_surface *surface)
+ {
+-    wld.pointer_focus = NULL;
++    pointer_unfocus();
+ }
+ 
+ static void pointer_motion(void *data, struct wl_pointer *pointer,
+@@ -1309,6 +1337,13 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
+     default:
+         return;
+     }
++    if (down) {
++        wld.buttons |= BIT(btn);
++    } else if (wld.buttons & BIT(btn)) {
++        wld.buttons &= ~BIT(btn);
++    } else {
++        return; /* pressed elsewhere, or to grab the pointer */
++    }
+     qemu_input_queue_btn(win->dcl.con, btn, down);
+ }
+ 
+@@ -1555,15 +1590,19 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
+     wld.locks_sent = false;
+ }
+ 
++/* The keyboard left, or is gone: no key is down for the guest any more. */
++static void keyboard_unfocus(void)
++{
++    if (wld.keyboard_focus) {
++        qkbd_state_lift_all_keys(wld.keyboard_focus->kbd);
++        wld.keyboard_focus = NULL;
++    }
++}
++
+ static void keyboard_leave(void *data, struct wl_keyboard *keyboard,
+                            uint32_t serial, struct wl_surface *surface)
+ {
+-    WlWindow *win = window_of_surface(surface);
+-
+-    if (win) {
+-        qkbd_state_lift_all_keys(win->kbd);
+-    }
+-    wld.keyboard_focus = NULL;
++    keyboard_unfocus();
+ }
+ 
+ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
+@@ -1905,18 +1944,23 @@ static void seat_capabilities(void *data, struct wl_seat *seat,
+         wld.pointer = wl_seat_get_pointer(seat);
+         wl_pointer_add_listener(wld.pointer, &pointer_listener, NULL);
+     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && wld.pointer) {
++        /* no leave or end comes for what is under way */
++        pointer_unfocus();
++        pinch_end(NULL, wld.pinch, 0, 0, true);
++        for (guint i = 0; wld.windows && i < wld.windows->len; i++) {
++            window_set_grab(g_ptr_array_index(wld.windows, i), false);
++        }
+         wl_pointer_release(wld.pointer);
+         wld.pointer = NULL;
+-        wld.pointer_focus = NULL;
+     }
+     pointer_gestures_update();
+     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wld.keyboard) {
+         wld.keyboard = wl_seat_get_keyboard(seat);
+         wl_keyboard_add_listener(wld.keyboard, &keyboard_listener, NULL);
+     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && wld.keyboard) {
++        keyboard_unfocus();
+         wl_keyboard_release(wld.keyboard);
+         wld.keyboard = NULL;
+-        wld.keyboard_focus = NULL;
+     }
+     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !wld.touch) {
+         wld.touch = wl_seat_get_touch(seat);

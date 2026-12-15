@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:43 -0500
+Subject: [PATCH] virtio-gpu-virgl: count commands in flight, not fences
+
+g->inflight counts the commands on the fence queue.  With async fences it
+was decremented once for each fence that signaled, however many commands
+the fence completed: fences are mergeable, so that can be several, or
+none.  The count drifted, or wrapped around.
+
+Complete fenced commands in one place, which counts each once.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index a3c6e65ffb..1fbf3238f0 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -50,6 +50,20 @@ struct virtio_gpu_virgl_resource {
+     void *map_fixed;
+ };
+ 
++/* Answers a fenced command whose fence signaled, and frees it. */
++static void virtio_gpu_virgl_fence_signaled(VirtIOGPU *g,
++                                            struct virtio_gpu_ctrl_command *cmd)
++{
++    trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
++    virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
++    QTAILQ_REMOVE(&g->fenceq, cmd, next);
++    g_free(cmd);
++    g->inflight--;
++    if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++        trace_virtio_gpu_dec_inflight_fences(g->inflight);
++    }
++}
++
+ static struct virtio_gpu_virgl_resource *
+ virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
+ {
+@@ -609,14 +623,7 @@ void virtio_gpu_virgl_frame_drawn(VirtIOGPU *g)
+         if (!cmd->fence_on_draw) {
+             continue;
+         }
+-        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+-        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+-        QTAILQ_REMOVE(&g->fenceq, cmd, next);
+-        g_free(cmd);
+-        g->inflight--;
+-        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-            trace_virtio_gpu_dec_inflight_fences(g->inflight);
+-        }
++        virtio_gpu_virgl_fence_signaled(g, cmd);
+     }
+     if (gl->draw_fence_timeout) {
+         timer_del(gl->draw_fence_timeout);
+@@ -1295,14 +1302,7 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
+         if (cmd->cmd_hdr.fence_id > fence) {
+             continue;
+         }
+-        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+-        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+-        QTAILQ_REMOVE(&g->fenceq, cmd, next);
+-        g_free(cmd);
+-        g->inflight--;
+-        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-            trace_virtio_gpu_dec_inflight_fences(g->inflight);
+-        }
++        virtio_gpu_virgl_fence_signaled(g, cmd);
+     }
+ }
+ 
+@@ -1316,14 +1316,7 @@ static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
+         if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX &&
+             cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx &&
+             cmd->cmd_hdr.fence_id <= fence_id) {
+-            trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+-            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+-            QTAILQ_REMOVE(&g->fenceq, cmd, next);
+-            g_free(cmd);
+-            g->inflight--;
+-            if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-                trace_virtio_gpu_dec_inflight_fences(g->inflight);
+-            }
++            virtio_gpu_virgl_fence_signaled(g, cmd);
+         }
+     }
+ }
+@@ -1391,17 +1384,10 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+                  */
+                 continue;
+             }
+-            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+-            QTAILQ_REMOVE(&g->fenceq, cmd, next);
+-            g_free(cmd);
++            virtio_gpu_virgl_fence_signaled(g, cmd);
+         }
+ 
+-        trace_virtio_gpu_fence_resp(f->fence_id);
+         g_free(f);
+-        g->inflight--;
+-        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-            trace_virtio_gpu_dec_inflight_fences(g->inflight);
+-        }
+     }
+ }
+ 

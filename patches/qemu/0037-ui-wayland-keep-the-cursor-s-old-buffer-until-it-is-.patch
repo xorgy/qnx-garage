@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] ui/wayland: keep the cursor's old buffer until it is released
+
+The old cursor image was destroyed, and its memory unmapped, before the
+new one took its place, although the compositor may still show it: what a
+surface shows is undefined then.  Attach the new buffer first, and drop
+the old one as any other: once the compositor has released it.
+
+Report a failure to map a buffer too, which left the window blank
+without a word.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index db22f84854..b6c2facd8c 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -347,6 +347,8 @@ static WlBuffer *buffer_new_shm(WlWindow *win, int width, int height,
+     }
+     b->data = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (b->data == MAP_FAILED) {
++        error_report("wayland: cannot map a %dx%d buffer: %s", width, height,
++                     strerror(errno));
+         close(fd);
+         g_free(b);
+         return NULL;
+@@ -1971,13 +1973,12 @@ static void wl_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
+         uint32_t bl = (p & 0xff) * a / 255;
+         ((uint32_t *)b->data)[i] = a << 24 | r << 16 | g << 8 | bl;
+     }
+-    if (wld.cursor_buffer) {
+-        buffer_free(wld.cursor_buffer);
+-    }
+-    wld.cursor_buffer = b;
+     wl_surface_attach(wld.cursor_surface, b->buffer, 0, 0);
+     wl_surface_damage_buffer(wld.cursor_surface, 0, 0, INT32_MAX, INT32_MAX);
+     wl_surface_commit(wld.cursor_surface);
++    b->busy = true;
++    buffer_drop(wld.cursor_buffer);
++    wld.cursor_buffer = b;
+     window_cursor_update(win);
+ }
+ 

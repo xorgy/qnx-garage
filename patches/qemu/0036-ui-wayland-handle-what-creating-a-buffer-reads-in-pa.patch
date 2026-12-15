@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] ui/wayland: handle what creating a buffer reads in passing
+
+Creating a dma-buf's wl_buffer waits for the compositor's answer on an
+event queue of its own.  That wait reads the other events there are too
+(input, presentation feedback, releases) and leaves them queued, while
+the file descriptor does not become readable for them again: they were
+handled only once the compositor sent something else.  Until then the
+guest could miss a key, or wait for a frame that was long on screen.
+Handle them from a bottom half.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index d07a22039d..db22f84854 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -263,6 +263,7 @@ static struct {
+ 
+     bool writing;
+     bool lost;              /* the connection is gone */
++    QEMUBH *dispatch_bh;
+     GPtrArray *windows;
+ } wld;
+ 
+@@ -477,6 +478,11 @@ static WlBuffer *buffer_new_dmabuf(WlWindow *win, QemuDmaBuf *dmabuf)
+     while (!creation.done &&
+            wl_display_roundtrip_queue(wld.dpy, queue) >= 0) {
+     }
++    /*
++     * That read events of the other queues too, for which the connection's
++     * file descriptor no longer becomes readable.
++     */
++    qemu_bh_schedule(wld.dispatch_bh);
+     zwp_linux_buffer_params_v1_destroy(params);
+     wl_event_queue_destroy(queue);
+     if (!creation.buffer) {
+@@ -2501,6 +2507,20 @@ static void wl_flush(void)
+     }
+ }
+ 
++/* Handles the events read so far. */
++static void wl_dispatch(void *opaque)
++{
++    if (wld.lost) {
++        return;
++    }
++    if (wl_display_dispatch_pending(wld.dpy) < 0) {
++        wl_lost();
++        return;
++    }
++    qemu_wayland_dispatch(wld.wl);
++    wl_flush();
++}
++
+ static void wl_read(void *opaque)
+ {
+     while (wl_display_prepare_read(wld.dpy) != 0) {
+@@ -2513,12 +2533,7 @@ static void wl_read(void *opaque)
+         wl_lost();
+         return;
+     }
+-    if (wl_display_dispatch_pending(wld.dpy) < 0) {
+-        wl_lost();
+-        return;
+-    }
+-    qemu_wayland_dispatch(wld.wl);
+-    wl_flush();
++    wl_dispatch(NULL);
+ }
+ 
+ #ifdef CONFIG_OPENGL
+@@ -2579,6 +2594,7 @@ static void wayland_init(DisplayState *ds, DisplayOptions *opts)
+ {
+     wld.windows = g_ptr_array_new();
+     wld.axis_source = -1;
++    wld.dispatch_bh = qemu_bh_new(wl_dispatch, NULL);
+     wld.wl = qemu_wayland_new(wld.dpy, outputs_changed, NULL);
+     wld.cursor_surface = wl_compositor_create_surface(wld.compositor);
+ 

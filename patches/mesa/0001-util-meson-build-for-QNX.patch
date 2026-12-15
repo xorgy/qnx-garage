@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:19 -0500
+Subject: [PATCH] util, meson: build for QNX
+
+Let Mesa's common code build for QNX 8.0 (meson's host system 'qnx'):
+
+- DETECT_OS_QNX, a POSIX system.
+- Build with _QNX_SOURCE, which QNX needs for anything beyond strict
+  POSIX (dladdr, BSD extensions).
+- QNX keeps POSIX regex and BSD sockets in libregex and libsocket, and
+  ships no pkg-config file for expat.
+- QNX ships <sys/inotify.h> without an implementation in its C library,
+  so check for inotify_init1() as well as for the header.
+- build_id: QNX's <sys/link.h> has no ElfW(Nhdr), and passes the program
+  headers to dl_iterate_phdr() callbacks as const.
+- memstream: QNX has no open_memstream(), so use the temporary file that
+  Windows uses.  Read back as open_memstream() would leave it: a
+  NUL-terminated buffer even when nothing was written, and the size of
+  what was read.
+- endianness from the compiler's __BYTE_ORDER__, since QNX has no
+  <endian.h>.
+- os_get_available_system_memory() from sysconf(), and
+  os_time_sleep(), os_time_nanosleep_until() and u_thread_setname() as on
+  Linux.
+
+QNX has no Gallium drivers and no window system platforms by default.
+
+diff --git a/meson.build b/meson.build
+index eb86cce9774..80045683dd6 100644
+--- a/meson.build
++++ b/meson.build
+@@ -198,6 +198,8 @@ if gallium_drivers.contains('auto')
+     gallium_drivers = ['llvmpipe', 'softpipe', 'zink', 'd3d12']
+   elif ['darwin', 'cygwin', 'haiku'].contains(host_machine.system())
+     gallium_drivers = ['llvmpipe', 'softpipe']
++  elif host_machine.system() == 'qnx'
++    gallium_drivers = []
+   else
+     error('Unknown OS @0@. Please pass -Dgallium-drivers to set driver options. Patches gladly accepted to fix this.'.format(
+           host_machine.system()))
+@@ -489,6 +491,8 @@ if _platforms.contains('auto')
+     _platforms = ['windows']
+   elif host_machine.system() == 'darwin'
+     _platforms = ['x11', 'macos']
++  elif host_machine.system() == 'qnx'
++    _platforms = []
+   else
+     error('Unknown OS @0@. Please pass -Dplatforms to set platforms. Patches gladly accepted to fix this.'.format(
+           host_machine.system()))
+@@ -1375,6 +1379,9 @@ elif host_machine.system() == 'windows'
+   endif
+ elif host_machine.system() == 'openbsd'
+   pre_args += '-D_ISOC11_SOURCE'
++elif host_machine.system() == 'qnx'
++  # Everything beyond strict POSIX, including dladdr and BSD extensions.
++  pre_args += '-D_QNX_SOURCE'
+ endif
+ 
+ # Check for generic C arguments
+@@ -1697,13 +1704,18 @@ if not ['linux'].contains(host_machine.system())
+ endif
+ 
+ foreach h : ['xlocale.h', 'linux/futex.h', 'endian.h', 'dlfcn.h', 'sys/shm.h',
+-             'cet.h', 'pthread_np.h', 'poll.h', 'sys/inotify.h',
+-             'linux/udmabuf.h', 'fenv.h']
++             'cet.h', 'pthread_np.h', 'poll.h', 'linux/udmabuf.h', 'fenv.h']
+   if cc.check_header(h)
+     pre_args += '-DHAVE_@0@'.format(h.to_upper().underscorify())
+   endif
+ endforeach
+ 
++# QNX ships <sys/inotify.h> without an implementation in its C library.
++if cc.check_header('sys/inotify.h') and \
++   cc.has_function('inotify_init1', prefix : '#include <sys/inotify.h>')
++  pre_args += '-DHAVE_SYS_INOTIFY_H'
++endif
++
+ functions_to_detect = {
+   'strtof': '',
+   'mkostemp': '',
+@@ -1932,7 +1944,8 @@ with_expat = get_option('expat') \
+   .disable_auto_if(with_platform_windows) \
+   .enable_if(with_intel_tools, error_message : 'Intel tools require expat')
+ 
+-if host_machine.system() == 'darwin'
++# Neither macOS nor QNX ships a pkg-config file for expat.
++if ['darwin', 'qnx'].contains(host_machine.system())
+   dep_expat = meson.get_compiler('c').find_library('expat', required : with_expat)
+ else
+   dep_expat = dependency('expat', allow_fallback: true,
+@@ -1960,12 +1973,17 @@ if host_machine.system() == 'windows'
+   if not dep_regex.found()
+     dep_regex = declare_dependency(compile_args : ['-DNO_REGEX'])
+   endif
++elif host_machine.system() == 'qnx'
++  # QNX keeps POSIX regex and BSD sockets out of libc.
++  dep_regex = cc.find_library('regex')
+ else
+   dep_regex = null_dep
+ endif
+ 
+ if with_platform_haiku
+   dep_network = cc.find_library('network')
++elif host_machine.system() == 'qnx'
++  dep_network = cc.find_library('socket')
+ endif
+ 
+ dep_futex = null_dep
+diff --git a/src/util/build_id.c b/src/util/build_id.c
+index 78d6398c557..0eacf693017 100644
+--- a/src/util/build_id.c
++++ b/src/util/build_id.c
+@@ -38,17 +38,35 @@ struct build_id_note {
+    const struct uuid_command uuid_cmd;
+ };
+ #else
++#if DETECT_OS_QNX
++#include <sys/link.h>
++
++/* QNX's ELF headers have no note header type. */
++typedef struct {
++   uint32_t n_namesz;
++   uint32_t n_descsz;
++   uint32_t n_type;
++} build_id_nhdr;
++
++/* QNX passes the program headers as const. */
++#define BUILD_ID_PHDR_INFO const struct dl_phdr_info
++#else
+ #include <link.h>
+-#ifndef NT_GNU_BUILD_ID
+-#define NT_GNU_BUILD_ID 3
+-#endif
+ 
+ #ifndef ElfW
+ #define ElfW(type) Elf_##type
+ #endif
+ 
++typedef ElfW(Nhdr) build_id_nhdr;
++#define BUILD_ID_PHDR_INFO struct dl_phdr_info
++#endif
++
++#ifndef NT_GNU_BUILD_ID
++#define NT_GNU_BUILD_ID 3
++#endif
++
+ struct build_id_note {
+-   ElfW(Nhdr) nhdr;
++   build_id_nhdr nhdr;
+ 
+    char name[4]; /* Note name for build-id is "GNU\0" */
+    uint8_t build_id[0];
+@@ -95,7 +113,7 @@ build_id_find_uuid_command(void *data_)
+ }
+ #else
+ static int
+-build_id_find_nhdr_callback(struct dl_phdr_info *info, size_t size, void *data_)
++build_id_find_nhdr_callback(BUILD_ID_PHDR_INFO *info, size_t size, void *data_)
+ {
+    struct callback_data *data = data_;
+ 
+@@ -130,7 +148,7 @@ build_id_find_nhdr_callback(struct dl_phdr_info *info, size_t size, void *data_)
+             return 1;
+          }
+ 
+-         size_t offset = sizeof(ElfW(Nhdr)) +
++         size_t offset = sizeof(build_id_nhdr) +
+                          ALIGN_POT(note->nhdr.n_namesz, 4) +
+                          ALIGN_POT(note->nhdr.n_descsz, 4);
+          note = (struct build_id_note *)((char *)note + offset);
+diff --git a/src/util/detect_os.h b/src/util/detect_os.h
+index 74037240c74..f490aea138e 100644
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -91,6 +91,11 @@
+ #define DETECT_OS_POSIX 1
+ #endif
+ 
++#if defined(__QNX__)
++#define DETECT_OS_QNX 1
++#define DETECT_OS_POSIX 1
++#endif
++
+ 
+ /*
+  * Make sure DETECT_OS_* are always defined, so that they can be used with #if
+@@ -146,5 +151,8 @@
+ #ifndef DETECT_OS_MANAGARM
+ #define DETECT_OS_MANAGARM 0
+ #endif
++#ifndef DETECT_OS_QNX
++#define DETECT_OS_QNX 0
++#endif
+ 
+ #endif /* DETECT_OS_H */
+diff --git a/src/util/memstream.c b/src/util/memstream.c
+index bd909b78ebf..2229320b3f8 100644
+--- a/src/util/memstream.c
++++ b/src/util/memstream.c
+@@ -63,6 +63,17 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
+    }
+ 
+    return success;
++#elif defined(U_MEMSTREAM_USE_TMPFILE)
++   FILE *const f = tmpfile();
++   if (!f)
++      return false;
++
++   *bufp = NULL;
++   *sizep = 0;
++   mem->f = f;
++   mem->bufp = bufp;
++   mem->sizep = sizep;
++   return true;
+ #else
+    FILE *const f = open_memstream(bufp, sizep);
+    mem->f = f;
+@@ -70,32 +81,41 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
+ #endif
+ }
+ 
+-#ifdef _WIN32
++#ifdef U_MEMSTREAM_USE_TMPFILE
+ static void
+ u_memstream_update_buffer(struct u_memstream *mem)
+ {
+    FILE *const f = mem->f;
+    long size = ftell(f);
+-   if (size > 0) {
+-      /* reserve space for the null terminator as well */
+-      if (*mem->bufp == NULL || *mem->sizep < size + 1)
+-         *mem->bufp = realloc(*mem->bufp, size + 1);
++   if (size < 0)
++      size = 0;
+ 
+-      fseek(f, 0, SEEK_SET);
+-      fread(*mem->bufp, 1, size, f);
++   /* Like open_memstream, always leave a NUL-terminated buffer, even when
++    * nothing was written.  Reserve space for the terminator as well.
++    */
++   if (*mem->bufp == NULL || *mem->sizep < (size_t)size + 1)
++      *mem->bufp = realloc(*mem->bufp, size + 1);
++
++   if (*mem->bufp) {
++      if (size > 0) {
++         fseek(f, 0, SEEK_SET);
++         size = fread(*mem->bufp, 1, size, f);
++      }
+       (*mem->bufp)[size] = '\0';
+    }
+    *mem->sizep = size;
+ }
+-#endif /* _WIN32 */
++#endif /* U_MEMSTREAM_USE_TMPFILE */
+ 
+ void
+ u_memstream_close(struct u_memstream *mem)
+ {
+    FILE *const f = mem->f;
+ 
+-#ifdef _WIN32
++#ifdef U_MEMSTREAM_USE_TMPFILE
+    u_memstream_update_buffer(mem);
++#endif
++#ifdef _WIN32
+    remove(mem->temp);
+ #endif
+ 
+@@ -105,10 +125,11 @@ u_memstream_close(struct u_memstream *mem)
+ int
+ u_memstream_flush(struct u_memstream *mem)
+ {
+-#ifndef _WIN32
++#ifndef U_MEMSTREAM_USE_TMPFILE
+    return fflush(mem->f);
+ #else
++   int ret = fflush(mem->f);
+    u_memstream_update_buffer(mem);
+-   return 0;
+-#endif /* _WIN32 */
++   return ret;
++#endif /* U_MEMSTREAM_USE_TMPFILE */
+ }
+diff --git a/src/util/memstream.h b/src/util/memstream.h
+index 42f374cd69b..e1a71b479fd 100644
+--- a/src/util/memstream.h
++++ b/src/util/memstream.h
+@@ -43,12 +43,21 @@
+ extern "C" {
+ #endif
+ 
++/* Without open_memstream(), the stream is a temporary file that is read
++ * back into the buffer on flush and close.
++ */
++#if defined(_WIN32) || defined(__QNX__)
++#define U_MEMSTREAM_USE_TMPFILE 1
++#endif
++
+ struct u_memstream
+ {
+    FILE *f;
+-#ifdef _WIN32
++#ifdef U_MEMSTREAM_USE_TMPFILE
+    char **bufp;
+    size_t *sizep;
++#endif
++#ifdef _WIN32
+    char temp[PATH_MAX];
+ #endif
+ };
+diff --git a/src/util/meson.build b/src/util/meson.build
+index cf4dc51ba48..0117dc3e4fa 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -334,7 +334,7 @@ else
+   )
+ endif
+ 
+-if with_platform_haiku
++if with_platform_haiku or host_machine.system() == 'qnx'
+   deps_for_libmesa_util += dep_network
+ endif
+ 
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 62520f6e4bb..2a349964377 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -62,7 +62,7 @@
+ #    define LOG_TAG "MESA"
+ #    include <android/log.h>
+ #  endif
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM || DETECT_OS_QNX
+ #  include <unistd.h>
+ #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+ #  include <sys/resource.h>
+@@ -485,6 +485,15 @@ os_get_available_system_memory(uint64_t *size)
+ 
+    *size = ((uint64_t)vm_stats.free_count + (uint64_t)vm_stats.inactive_count) * PAGE_SIZE;
+    return true;
++#elif DETECT_OS_QNX
++   const long avail_pages = sysconf(_SC_AVPHYS_PAGES);
++   const long page_size = sysconf(_SC_PAGESIZE);
++
++   if (avail_pages <= 0 || page_size <= 0)
++      return false;
++
++   *size = (uint64_t)avail_pages * (uint64_t)page_size;
++   return true;
+ #else
+    return false;
+ #endif
+diff --git a/src/util/os_time.c b/src/util/os_time.c
+index 71fc7e3032b..2625a622bb8 100644
+--- a/src/util/os_time.c
++++ b/src/util/os_time.c
+@@ -64,7 +64,7 @@ os_time_get_nano(void)
+ void
+ os_time_nanosleep_until(int64_t deadline)
+ {
+-#if DETECT_OS_LINUX || DETECT_OS_MANAGARM
++#if DETECT_OS_LINUX || DETECT_OS_MANAGARM || DETECT_OS_QNX
+    struct timespec time;
+    time.tv_sec = deadline / INT64_C(1000000000);
+    time.tv_nsec = deadline % INT64_C(1000000000);
+@@ -80,7 +80,7 @@ os_time_nanosleep_until(int64_t deadline)
+ void
+ os_time_sleep(int64_t usecs)
+ {
+-#if DETECT_OS_LINUX || DETECT_OS_MANAGARM || DETECT_OS_FUCHSIA
++#if DETECT_OS_LINUX || DETECT_OS_MANAGARM || DETECT_OS_FUCHSIA || DETECT_OS_QNX
+    struct timespec time;
+    time.tv_sec = usecs / 1000000;
+    time.tv_nsec = (usecs % 1000000) * 1000;
+diff --git a/src/util/u_endian.h b/src/util/u_endian.h
+index fd786423d1f..6b6f8a745b9 100644
+--- a/src/util/u_endian.h
++++ b/src/util/u_endian.h
+@@ -87,6 +87,16 @@
+ #define UTIL_ARCH_LITTLE_ENDIAN 1
+ #define UTIL_ARCH_BIG_ENDIAN 0
+ 
++#elif defined(__QNX__)
++
++#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++# define UTIL_ARCH_LITTLE_ENDIAN 1
++# define UTIL_ARCH_BIG_ENDIAN 0
++#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++# define UTIL_ARCH_LITTLE_ENDIAN 0
++# define UTIL_ARCH_BIG_ENDIAN 1
++#endif
++
+ #elif defined(__OPENCL_VERSION__)
+ 
+ #define UTIL_ARCH_LITTLE_ENDIAN 1
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index d6b3a074e1d..bb88de5044e 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -98,7 +98,7 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
+ void u_thread_setname( const char *name )
+ {
+ #if defined(HAVE_PTHREAD)
+-#if DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || defined(__GLIBC__) || DETECT_OS_MANAGARM || DETECT_OS_FUCHSIA
++#if DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || defined(__GLIBC__) || DETECT_OS_MANAGARM || DETECT_OS_FUCHSIA || DETECT_OS_QNX
+    int ret = pthread_setname_np(pthread_self(), name);
+    if (ret == ERANGE) {
+       char buf[16];

@@ -1,0 +1,670 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:20 -0500
+Subject: [PATCH] venus: VK_QNX_external_memory_screen_buffer
+
+Import Screen buffers allocated on devg-virtgpu as Vulkan memory, by the
+file descriptor of their memory in their native image, which for Venus is
+a dma-buf.  The image of a Screen buffer is created when its (dedicated)
+memory is imported, since the buffer's layout is not known before, and
+takes the buffer's stride and DRM format modifier, as the image of an
+Android hardware buffer does.  Only RGB formats are supported, so no
+external formats.
+
+The extension needs VK_EXT_image_drm_format_modifier and
+VK_EXT_queue_family_foreign from the renderer, and is not passed on to
+it.
+
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index eca629ef24e..bef2c71c1d9 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -148,6 +148,10 @@ if with_platform_wayland or with_platform_x11 or \
+   vn_c_args += '-DVN_USE_WSI_PLATFORM'
+ endif
+ 
++if with_platform_qnx_screen
++  libvn_files += files('vn_qnx_screen_buffer.c')
++endif
++
+ if with_platform_wayland
+   vn_deps += dep_wayland_client
+ endif
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index b5e50e8a6a6..54632bd7edc 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -275,10 +275,13 @@ vn_device_fix_create_info(const struct vn_device *dev,
+    uint32_t extra_count = 0;
+    uint32_t block_count = 0;
+ 
+-   /* fix for WSI (treat AHB as WSI extension for simplicity) */
++   /* fix for WSI (treat AHB, and QNX Screen buffers, as WSI extensions for
++    * simplicity)
++    */
+    const bool has_wsi =
+       app_exts->KHR_swapchain || app_exts->ANDROID_native_buffer ||
+-      app_exts->ANDROID_external_memory_android_hardware_buffer;
++      app_exts->ANDROID_external_memory_android_hardware_buffer ||
++      app_exts->QNX_external_memory_screen_buffer;
+    if (has_wsi) {
+       if (renderer_exts->EXT_image_drm_format_modifier &&
+           !app_exts->EXT_image_drm_format_modifier) {
+@@ -325,6 +328,14 @@ vn_device_fix_create_info(const struct vn_device *dev,
+          block_exts[block_count++] =
+             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+       }
++
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++      /* see vn_qnx_screen_buffer.c */
++      if (app_exts->QNX_external_memory_screen_buffer) {
++         block_exts[block_count++] =
++            VK_QNX_EXTERNAL_MEMORY_SCREEN_BUFFER_EXTENSION_NAME;
++      }
++#endif
+    }
+ 
+    if (app_exts->KHR_external_memory_fd ||
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 4549facb730..22e93924b1f 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -19,6 +19,7 @@
+ #include "vn_device.h"
+ #include "vn_image.h"
+ #include "vn_physical_device.h"
++#include "vn_qnx_screen_buffer.h"
+ #include "vn_renderer.h"
+ #include "vn_renderer_util.h"
+ 
+@@ -384,9 +385,22 @@ vn_AllocateMemory(VkDevice device,
+    if (import_fd_info && !import_fd_info->handleType)
+       import_fd_info = NULL;
+ 
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   const VkImportScreenBufferInfoQNX *screen_buffer_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_SCREEN_BUFFER_INFO_QNX);
++#endif
++
+    VkResult result;
+    if (mem->base.vk.ahardware_buffer) {
+       result = vn_android_device_import_ahb(dev, mem, pAllocateInfo);
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   } else if (screen_buffer_info && screen_buffer_info->buffer) {
++      result = vn_qnx_device_import_screen_buffer(dev, mem, pAllocateInfo,
++                                                  screen_buffer_info->buffer);
++      if (result == VK_SUCCESS)
++         vn_wsi_memory_info_init(mem, pAllocateInfo);
++#endif
+    } else if (import_fd_info) {
+       result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo,
+                                                import_fd_info->fd);
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index fc42629c467..496d8f28389 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -20,6 +20,7 @@
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_physical_device.h"
++#include "vn_qnx_screen_buffer.h"
+ #include "vn_wsi.h"
+ 
+ #define IMAGE_REQS_CACHE_MAX_ENTRIES 500
+@@ -557,6 +558,9 @@ vn_CreateImage(VkDevice device,
+    const VkImageSwapchainCreateInfoKHR *swapchain_info = NULL;
+    const VkExternalMemoryImageCreateInfo *external_info = NULL;
+    bool ahb_info = false;
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   bool screen_buffer_info = false;
++#endif
+ 
+    vk_foreach_struct_const(sType, pnext, pCreateInfo->pNext) {
+       switch ((uint32_t)sType) {
+@@ -579,6 +583,11 @@ vn_CreateImage(VkDevice device,
+             external_info->handleTypes ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
+             ahb_info = true;
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++         else if (external_info->handleTypes ==
++                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX)
++            screen_buffer_info = true;
++#endif
+          break;
+       default:
+          break;
+@@ -602,6 +611,11 @@ vn_CreateImage(VkDevice device,
+       result = vn_android_image_from_anb(dev, pCreateInfo, alloc, &img);
+    } else if (ahb_info) {
+       result = vn_image_create_deferred(dev, pCreateInfo, alloc, &img);
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   } else if (screen_buffer_info) {
++      /* initialized when its memory is imported */
++      result = vn_qnx_image_create_deferred(dev, pCreateInfo, alloc, &img);
++#endif
+    } else if (swapchain_info) {
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+       result = vn_image_create_deferred(dev, pCreateInfo, alloc, &img);
+@@ -645,6 +659,10 @@ vn_DestroyImage(VkDevice device,
+    /* must not ask renderer to destroy uninitialized deferred image */
+    if (!img->deferred || img->deferred_initialized)
+       vn_async_vkDestroyImage(dev->primary_ring, device, image, NULL);
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   if (img->qnx_deferred)
++      vn_qnx_image_destroy_deferred(dev, img, alloc);
++#endif
+ 
+    vk_image_destroy(&dev->base.vk, alloc, &img->base.vk);
+ }
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+index 74bdeeda3b9..7be9c00f8f6 100644
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -52,6 +52,10 @@ struct vn_image {
+     */
+    bool deferred;
+    bool deferred_initialized;
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   /* the create info of a QNX Screen buffer's image, until initialized */
++   struct vn_qnx_deferred *qnx_deferred;
++#endif
+ 
+    struct {
+       bool is_prime_blit_src;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 88aaa7336ff..58678102626 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -21,6 +21,7 @@
+ 
+ #include "vn_android.h"
+ #include "vn_instance.h"
++#include "vn_qnx_screen_buffer.h"
+ 
+ #define IMAGE_FORMAT_CACHE_MAX_ENTRIES 100
+ #define VN_BASE_OFFSET                 sizeof(VkBaseOutStructure)
+@@ -448,6 +449,10 @@ vn_physical_device_init_features(struct vn_physical_device *physical_dev)
+     * See vn_physical_device_get_native_extensions.
+     */
+    feats->deviceMemoryReport = true;
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   feats->screenBufferImport =
++      supported_exts->QNX_external_memory_screen_buffer;
++#endif
+ 
+    /* VK_EXT_map_memory_placed */
+    if (supported_exts->EXT_map_memory_placed) {
+@@ -1098,6 +1103,11 @@ vn_physical_device_init_external_memory(
+       physical_dev->external_memory.supported_handle_types =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++      /* QNX Screen's buffers (vn_qnx_screen_buffer.c) */
++      physical_dev->external_memory.supported_handle_types |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX;
++#endif
+ #endif
+    }
+ }
+@@ -1182,6 +1192,11 @@ vn_physical_device_get_native_extensions(
+       exts->KHR_external_memory_fd = true;
+       exts->EXT_external_memory_dma_buf = true;
+ #endif /* !DETECT_OS_WINDOWS */
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++      if (renderer_exts->EXT_image_drm_format_modifier &&
++          renderer_exts->EXT_queue_family_foreign)
++         exts->QNX_external_memory_screen_buffer = true;
++#endif
+    }
+ #endif /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
+@@ -2788,6 +2803,14 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+ 
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++      if (external_info->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX) {
++         return vn_qnx_get_screen_buffer_image_props(
++            physical_dev, pImageFormatInfo, pImageFormatProperties);
++      }
++#endif
++
+       /* Fully resolve AHB image format query on the driver side. */
+       if (external_info->handleType ==
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+diff --git a/src/virtio/vulkan/vn_qnx_screen_buffer.c b/src/virtio/vulkan/vn_qnx_screen_buffer.c
+new file mode 100644
+index 00000000000..809235280b0
+--- /dev/null
++++ b/src/virtio/vulkan/vn_qnx_screen_buffer.c
+@@ -0,0 +1,384 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * VK_QNX_external_memory_screen_buffer.
++ *
++ * A Screen buffer allocated on devg-virtgpu carries the file descriptor of
++ * its memory in its native image (WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD).  For
++ * Venus on QNX that file descriptor is a dma-buf (see qnx_bo_export_dma_buf
++ * in vn_renderer_qnx.c), and the buffer is imported as one.
++ *
++ * The image of a Screen buffer is created when its (dedicated) memory is
++ * imported, as the buffer's layout is not known before, and takes the
++ * buffer's stride and DRM format modifier, as the image of an Android
++ * hardware buffer does.
++ */
++
++#include "vn_qnx_screen_buffer.h"
++
++#include <dlfcn.h>
++#include <screen/iomsg.h> /* win_image_t */
++#include <screen/screen.h>
++#include <unistd.h>
++
++#include "c11/threads.h"
++#include "vk_format.h"
++#include "vk_util.h"
++
++#include "vn_device.h"
++#include "vn_device_memory.h"
++#include "vn_image.h"
++#include "vn_physical_device.h"
++
++/* libscreen is loaded at run time, so that the driver also loads where
++ * Screen is not installed.
++ */
++static struct {
++   once_flag once;
++   int (*get_buffer_property_pv)(screen_buffer_t, int, void **);
++} screen = { .once = ONCE_FLAG_INIT };
++
++static void
++screen_load(void)
++{
++   void *lib = dlopen("libscreen.so.1", RTLD_NOW | RTLD_LOCAL);
++   if (lib)
++      screen.get_buffer_property_pv =
++         (int (*)(screen_buffer_t, int, void **))dlsym(
++            lib, "screen_get_buffer_property_pv");
++}
++
++/* A Screen buffer's native image, if it's one Venus can import. */
++static const win_image_t *
++buffer_image(const struct _screen_buffer *buffer)
++{
++   call_once(&screen.once, screen_load);
++   win_image_t *img = NULL;
++   if (!buffer || !screen.get_buffer_property_pv ||
++       screen.get_buffer_property_pv((screen_buffer_t)buffer,
++                                     SCREEN_PROPERTY_NATIVE_IMAGE,
++                                     (void **)&img) ||
++       !img || !(img->share_flags & WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD))
++      return NULL;
++   return img;
++}
++
++/* The Vulkan format of a Screen format (memory order), or UNDEFINED. */
++static VkFormat
++buffer_format(int format)
++{
++   switch (format) {
++   case SCREEN_FORMAT_RGBA8888:
++   case SCREEN_FORMAT_RGBX8888:
++      return VK_FORMAT_B8G8R8A8_UNORM;
++   case SCREEN_FORMAT_BGRA8888:
++   case SCREEN_FORMAT_BGRX8888:
++      return VK_FORMAT_R8G8B8A8_UNORM;
++   case SCREEN_FORMAT_RGBA1010102:
++   case SCREEN_FORMAT_RGBX1010102:
++      return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
++   case SCREEN_FORMAT_BGRA1010102:
++   case SCREEN_FORMAT_BGRX1010102:
++      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++   case SCREEN_FORMAT_RGB565:
++      return VK_FORMAT_R5G6B5_UNORM_PACK16;
++   case SCREEN_FORMAT_BYTE:
++      return VK_FORMAT_R8_UNORM;
++   default:
++      return VK_FORMAT_UNDEFINED;
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetScreenBufferPropertiesQNX(VkDevice device,
++                                const struct _screen_buffer *buffer,
++                                VkScreenBufferPropertiesQNX *pProperties)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   const win_image_t *img = buffer_image(buffer);
++   const VkFormat format =
++      img ? buffer_format(img->format) : VK_FORMAT_UNDEFINED;
++   if (!img || format == VK_FORMAT_UNDEFINED)
++      return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   uint32_t types = 0;
++   const int fd = (int)(intptr_t)img->dvaddr;
++   VkResult result = vn_get_memory_dma_buf_properties(dev, fd, &types);
++   if (result != VK_SUCCESS)
++      return vn_error(dev->instance, result);
++   pProperties->allocationSize =
++      (VkDeviceSize)img->offset + (VkDeviceSize)img->size;
++   pProperties->memoryTypeBits = types;
++
++   VkScreenBufferFormatPropertiesQNX *props =
++      vk_find_struct(pProperties->pNext, SCREEN_BUFFER_FORMAT_PROPERTIES_QNX);
++   if (props) {
++      /* the features of the format with the buffer's DRM format modifier */
++      VkDrmFormatModifierPropertiesEXT mods[32];
++      VkDrmFormatModifierPropertiesListEXT list = {
++         .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++         .drmFormatModifierCount = ARRAY_SIZE(mods),
++         .pDrmFormatModifierProperties = mods,
++      };
++      VkFormatProperties2 format_props = {
++         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++         .pNext = &list,
++      };
++      vn_GetPhysicalDeviceFormatProperties2(
++         vn_physical_device_to_handle(dev->physical_device), format,
++         &format_props);
++      VkFormatFeatureFlags features = 0;
++      for (uint32_t i = 0;
++           i < MIN2(list.drmFormatModifierCount, ARRAY_SIZE(mods)); i++) {
++         if (mods[i].drmFormatModifier == img->modifier)
++            features = mods[i].drmFormatModifierTilingFeatures;
++      }
++      props->format = format;
++      props->externalFormat = 0;
++      props->screenUsage = (uint64_t)img->usage;
++      props->formatFeatures = features;
++      props->samplerYcbcrConversionComponents = (VkComponentMapping){
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY
++      };
++      props->suggestedYcbcrModel =
++         VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
++      props->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
++      props->suggestedXChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
++      props->suggestedYChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
++   }
++   return VK_SUCCESS;
++}
++
++/* ----- images --------------------------------------------------------------
++ */
++
++/* The create info of a Screen buffer's image, with the parts of its pNext
++ * chain that matter, kept until its memory is imported.
++ */
++struct vn_qnx_deferred {
++   VkImageCreateInfo create;
++   VkImageFormatListCreateInfo format_list;
++   VkImageStencilUsageCreateInfo stencil;
++};
++
++VkResult
++vn_qnx_image_create_deferred(struct vn_device *dev,
++                             const VkImageCreateInfo *create_info,
++                             const VkAllocationCallbacks *alloc,
++                             struct vn_image **out_img)
++{
++   const VkImageFormatListCreateInfo *list =
++      vk_find_struct_const(create_info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++   const VkImageStencilUsageCreateInfo *stencil = vk_find_struct_const(
++      create_info->pNext, IMAGE_STENCIL_USAGE_CREATE_INFO);
++   const uint32_t view_format_count = list ? list->viewFormatCount : 0;
++   const uint32_t queue_family_count =
++      create_info->sharingMode == VK_SHARING_MODE_CONCURRENT
++         ? create_info->queueFamilyIndexCount
++         : 0;
++
++   struct vn_image *img =
++      vk_image_create(&dev->base.vk, create_info, alloc, sizeof(*img));
++   if (!img)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   vn_object_set_id(img, vn_get_next_obj_id(), VK_OBJECT_TYPE_IMAGE);
++
++   VK_MULTIALLOC(ma);
++   VK_MULTIALLOC_DECL(&ma, struct vn_qnx_deferred, d, 1);
++   VK_MULTIALLOC_DECL(&ma, VkFormat, view_formats, view_format_count);
++   VK_MULTIALLOC_DECL(&ma, uint32_t, queue_families, queue_family_count);
++   if (!vk_multialloc_zalloc2(&ma, &dev->base.vk.alloc, alloc,
++                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
++      vk_image_destroy(&dev->base.vk, alloc, &img->base.vk);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   d->create = *create_info;
++   d->create.pNext = NULL;
++   if (queue_family_count) {
++      typed_memcpy(queue_families, create_info->pQueueFamilyIndices,
++                   queue_family_count);
++      d->create.pQueueFamilyIndices = queue_families;
++   }
++   if (list) {
++      typed_memcpy(view_formats, list->pViewFormats, view_format_count);
++      d->format_list = (VkImageFormatListCreateInfo){
++         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++         .viewFormatCount = view_format_count,
++         .pViewFormats = view_formats,
++      };
++      __vk_append_struct(&d->create, &d->format_list);
++   }
++   if (stencil) {
++      d->stencil = *stencil;
++      d->stencil.pNext = NULL;
++      __vk_append_struct(&d->create, &d->stencil);
++   }
++
++   img->deferred = true;
++   img->qnx_deferred = d;
++   *out_img = img;
++   return VK_SUCCESS;
++}
++
++void
++vn_qnx_image_destroy_deferred(struct vn_device *dev,
++                              struct vn_image *img,
++                              const VkAllocationCallbacks *alloc)
++{
++   vk_free2(&dev->base.vk.alloc, alloc, img->qnx_deferred);
++   img->qnx_deferred = NULL;
++}
++
++/* Initializes the image of a Screen buffer, in the buffer's layout. */
++static VkResult
++image_init(struct vn_device *dev,
++           const win_image_t *buf,
++           struct vn_image *img)
++{
++   if (img->deferred_initialized)
++      return VK_SUCCESS;
++   const struct vn_qnx_deferred *d = img->qnx_deferred;
++   if (!d)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   VkImageCreateInfo create = d->create;
++   create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   const VkSubresourceLayout plane = {
++      .offset = (VkDeviceSize)buf->offset,
++      .rowPitch = (VkDeviceSize)buf->strides[0],
++   };
++   VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = {
++      .sType =
++         VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++      .pNext = create.pNext,
++      .drmFormatModifier = buf->modifier,
++      .drmFormatModifierPlaneCount = 1,
++      .pPlaneLayouts = &plane,
++   };
++   const VkExternalMemoryImageCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = &modifier,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   create.pNext = &external;
++   return vn_image_init_deferred(dev, &create, img);
++}
++
++VkResult
++vn_qnx_device_import_screen_buffer(struct vn_device *dev,
++                                   struct vn_device_memory *mem,
++                                   const VkMemoryAllocateInfo *alloc_info,
++                                   const struct _screen_buffer *buffer)
++{
++   struct vk_device_memory *mem_vk = &mem->base.vk;
++   const win_image_t *buf = buffer_image(buffer);
++   if (!buf)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   const int fd = (int)(intptr_t)buf->dvaddr;
++
++   uint32_t types = 0;
++   VkResult result = vn_get_memory_dma_buf_properties(dev, fd, &types);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vk_find_struct_const(alloc_info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++   VkMemoryRequirements reqs = {
++      .size = (VkDeviceSize)buf->offset + (VkDeviceSize)buf->size,
++      .memoryTypeBits = types,
++   };
++   if (dedicated && dedicated->image != VK_NULL_HANDLE) {
++      struct vn_image *img = vn_image_from_handle(dedicated->image);
++      result = image_init(dev, buf, img);
++      if (result != VK_SUCCESS)
++         return result;
++      reqs.memoryTypeBits &=
++         img->requirements[0].memory.memoryRequirements.memoryTypeBits;
++   }
++   if (!reqs.memoryTypeBits)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   if (!((1u << mem_vk->memory_type_index) & reqs.memoryTypeBits))
++      mem_vk->memory_type_index = ffs(reqs.memoryTypeBits) - 1;
++   mem_vk->size = reqs.size;
++
++   /* the import owns the file descriptor, and Screen keeps its own */
++   const int dup_fd = dup(fd);
++   if (dup_fd < 0)
++      return VK_ERROR_TOO_MANY_OBJECTS;
++
++   /* pass on the dedicated allocation info only */
++   VkMemoryDedicatedAllocateInfo local_dedicated;
++   if (dedicated) {
++      local_dedicated = *dedicated;
++      local_dedicated.pNext = NULL;
++      dedicated = &local_dedicated;
++   }
++   const VkMemoryAllocateInfo local_alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = dedicated,
++      .allocationSize = mem_vk->size,
++      .memoryTypeIndex = mem_vk->memory_type_index,
++   };
++   result = vn_device_memory_import_dma_buf(dev, mem, &local_alloc, dup_fd);
++   if (result != VK_SUCCESS)
++      close(dup_fd);
++   return result;
++}
++
++/* Image format queries for Screen buffers are answered as for dma-bufs of
++ * a DRM format modifier, since their images take the buffer's layout
++ * whatever tiling they are created with.
++ */
++VkResult
++vn_qnx_get_screen_buffer_image_props(
++   struct vn_physical_device *physical_dev,
++   const VkPhysicalDeviceImageFormatInfo2 *info,
++   VkImageFormatProperties2 *props)
++{
++   if (info->tiling != VK_IMAGE_TILING_OPTIMAL &&
++       info->tiling != VK_IMAGE_TILING_LINEAR)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {
++      .sType =
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++      .drmFormatModifier = 0, /* linear, which any Screen buffer can be */
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   const VkPhysicalDeviceExternalImageFormatInfo external = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .pNext = &modifier,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   VkPhysicalDeviceImageFormatInfo2 local = *info;
++   local.pNext = &external;
++   local.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++
++   VkExternalImageFormatProperties *external_props =
++      vk_find_struct(props->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++   VkImageFormatProperties2 local_props = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++   };
++   VkResult result = vn_GetPhysicalDeviceImageFormatProperties2(
++      vn_physical_device_to_handle(physical_dev), &local, &local_props);
++   if (result != VK_SUCCESS)
++      return result;
++   props->imageFormatProperties = local_props.imageFormatProperties;
++   props->imageFormatProperties.maxMipLevels = 1;
++   props->imageFormatProperties.maxArrayLayers = 1;
++   props->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++   if (external_props) {
++      external_props->externalMemoryProperties = (VkExternalMemoryProperties){
++         .externalMemoryFeatures =
++            VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
++            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++         .compatibleHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX,
++      };
++   }
++   return VK_SUCCESS;
++}
+diff --git a/src/virtio/vulkan/vn_qnx_screen_buffer.h b/src/virtio/vulkan/vn_qnx_screen_buffer.h
+new file mode 100644
+index 00000000000..279b1db4340
+--- /dev/null
++++ b/src/virtio/vulkan/vn_qnx_screen_buffer.h
+@@ -0,0 +1,38 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VN_QNX_SCREEN_BUFFER_H
++#define VN_QNX_SCREEN_BUFFER_H
++
++#include "vn_common.h"
++
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++
++VkResult
++vn_qnx_image_create_deferred(struct vn_device *dev,
++                             const VkImageCreateInfo *create_info,
++                             const VkAllocationCallbacks *alloc,
++                             struct vn_image **out_img);
++
++void
++vn_qnx_image_destroy_deferred(struct vn_device *dev,
++                              struct vn_image *img,
++                              const VkAllocationCallbacks *alloc);
++
++VkResult
++vn_qnx_device_import_screen_buffer(struct vn_device *dev,
++                                   struct vn_device_memory *mem,
++                                   const VkMemoryAllocateInfo *alloc_info,
++                                   const struct _screen_buffer *buffer);
++
++VkResult
++vn_qnx_get_screen_buffer_image_props(
++   struct vn_physical_device *physical_dev,
++   const VkPhysicalDeviceImageFormatInfo2 *info,
++   VkImageFormatProperties2 *props);
++
++#endif /* VK_USE_PLATFORM_SCREEN_QNX */
++
++#endif /* VN_QNX_SCREEN_BUFFER_H */

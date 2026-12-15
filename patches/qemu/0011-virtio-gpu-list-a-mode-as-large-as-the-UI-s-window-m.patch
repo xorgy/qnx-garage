@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:38:02 -0500
+Subject: [PATCH] virtio-gpu: list a mode as large as the UI's window may
+ become
+
+Some guests size what they compose once, when they start, from the
+modes they are offered then: a window made larger later, full screen
+on a larger monitor or moved to a portrait one, shows their output
+scaled up.  Let UIs say how large their window may become, as the box
+that covers each of the host's monitors as it is oriented
+(QemuUIInfo.bound_width and bound_height), and list a mode of that size
+in the EDID, as a detailed timing in the CTA extension, when it is
+larger than the preferred mode.  Its refresh rate matters to no one, so
+it is the highest of 60 Hz or less that fits a detailed timing.
+
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index da20a7ff15..2987200193 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -559,6 +559,8 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     bool has_dtd;
+     Timings prev_timings;
+     bool has_prev, prev_fits_dtd = false;
++    Timings bound_timings;
++    bool has_bound = false;
+ 
+     /* =============== set defaults  =============== */
+ 
+@@ -618,6 +620,28 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+                         prev_timings.clock < 65536;
+     }
+ 
++    /*
++     * The largest mode, if larger than the preferred one and not the
++     * previous; its rate matters to no one (nothing is shown in it but a
++     * part of it, the size of the preferred mode), so it is the highest of
++     * 60 Hz or less that fits a detailed timing.
++     */
++    if (info->boundx && info->boundy && info->boundx < 4096 &&
++        info->boundy < 4096 &&
++        (info->boundx > info->prefx || info->boundy > info->prefy) &&
++        (!has_prev || info->boundx != info->prevx ||
++         info->boundy != info->prevy)) {
++        uint32_t rate = 60000;
++
++        generate_timings(&bound_timings, rate, info->boundx, info->boundy);
++        if (bound_timings.clock >= 65536) {
++            rate = (uint64_t)rate * 65535 / bound_timings.clock;
++            generate_timings(&bound_timings, rate, info->boundx,
++                             info->boundy);
++        }
++        has_bound = bound_timings.clock < 65536;
++    }
++
+     /* =============== extensions  =============== */
+ 
+     if (size >= 256) {
+@@ -767,6 +791,19 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+                          width_mm, height_mm);
+     }
+ 
++    /* The largest mode, after it (or in its place). */
++    if (has_bound && dta) {
++        uint8_t *slot = dta + dta[2];
++
++        while (slot + 18 <= dta + 127 && slot[0] | slot[1]) {
++            slot += 18; /* (a detailed timing has a nonzero clock) */
++        }
++        if (slot + 18 <= dta + 127) {
++            edid_desc_timing(slot, &bound_timings, info->boundx, info->boundy,
++                             width_mm, height_mm);
++        }
++    }
++
+     /* =============== display id extensions =============== */
+ 
+     if (did) {
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 357a488749..487b8dc464 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -85,6 +85,8 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .prevx = g->req_state[scanout].prev_width,
+         .prevy = g->req_state[scanout].prev_height,
+         .prev_refresh_rate = g->req_state[scanout].prev_refresh_rate,
++        .boundx = g->req_state[scanout].bound_width,
++        .boundy = g->req_state[scanout].bound_height,
+     };
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+@@ -150,6 +152,8 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+            sizeof(info->scanout_formats));
+     g->req_state[idx].width = info->width;
+     g->req_state[idx].height = info->height;
++    g->req_state[idx].bound_width = info->bound_width;
++    g->req_state[idx].bound_height = info->bound_height;
+     g->req_state[idx].width_mm = info->width_mm;
+     g->req_state[idx].height_mm = info->height_mm;
+     g->req_state[idx].subpixel = info->subpixel;
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index 4f0b32787f..a1515e537a 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -38,6 +38,13 @@ typedef struct qemu_edid_info {
+     uint32_t    prevx;
+     uint32_t    prevy;
+     uint32_t    prev_refresh_rate; /* [mHz] */
++    /*
++     * A mode of the largest size the display may take (boundx 0 if none),
++     * for guests that size what they compose once: the box covering each
++     * monitor a UI's window may go to.
++     */
++    uint32_t    boundx;
++    uint32_t    boundy;
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 2165bf80b1..0e1cfc3ad5 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -117,6 +117,8 @@ struct virtio_gpu_requested_state {
+     /* the mode before the last change, which stays valid */
+     uint32_t prev_width, prev_height;
+     uint32_t prev_refresh_rate;
++    /* the largest the UI's window may become (QemuUIInfo) */
++    uint32_t bound_width, bound_height;
+     uint32_t refresh_min;
+     uint32_t scanout_format_count;
+     QemuUIScanoutFormat scanout_formats[QEMU_UI_SCANOUT_FORMATS_MAX];
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 1f0d24e0e4..14b0008d06 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -143,6 +143,13 @@ typedef struct QemuUIInfo {
+      */
+     uint32_t  scanout_format_count;
+     QemuUIScanoutFormat scanout_formats[QEMU_UI_SCANOUT_FORMATS_MAX];
++    /*
++     * The size of a box covering each of the host's monitors, each as it is
++     * oriented, in the window's pixels: the largest the window may become
++     * (made fullscreen on any of them); 0 if unknown.
++     */
++    uint32_t  bound_width;
++    uint32_t  bound_height;
+ } QemuUIInfo;
+ 
+ /* cursor data format is 32bit RGBA */

@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:36:06 -0500
+Subject: [PATCH] virtio-input: let virtio-keyboard tell the guest what keys
+ type
+
+With the new keysyms property on, virtio-keyboard passes on what UIs
+know of each key: ahead of its EV_KEY, an EV_MSC event of code 6 holds
+the X11 keysym it types in the host's layout, and one of code 7 its
+keycap (the keysym without modifiers).  evdev leaves these MSC codes
+unassigned; the keyboard advertises them in its EV_MSC bits only when
+the property is on.  The host's lock key state reaches the guest as
+EV_LED events whenever it changes, so that the guest's follows it.
+
+A guest driver that knows of this can type what the host's layout
+types without a layout of its own, and follow layout changes on the
+host.  Others see two unknown MSC codes and the host's LEDs, and are
+otherwise unaffected; the property is off by default.
+
+diff --git a/docs/system/devices/virtio/virtio-input.rst b/docs/system/devices/virtio/virtio-input.rst
+index 60d237217b..b6093b2de0 100644
+--- a/docs/system/devices/virtio/virtio-input.rst
++++ b/docs/system/devices/virtio/virtio-input.rst
+@@ -28,3 +28,27 @@ Each comes with a ``-pci`` suffix for PCI, and a ``-device`` suffix for
+ MMIO.  Like other input devices, they can be bound to a display with the
+ ``display`` and ``head`` properties.  ``virtio-input-host`` passes the
+ events of a host evdev device on instead (``evdev`` property).
++
++Keysyms
++-------
++
++A guest maps the key codes it gets to characters with a keyboard layout
++of its own.  With ``keysyms=on``, ``virtio-keyboard`` also tells it what
++each key types in the host's keyboard layout, where the UI knows (the
++Wayland UI with xkbcommon does), so that the guest can type what the
++host's layout types and follow changes of it:
++
++ * Ahead of a key's ``EV_KEY`` event, an ``EV_MSC`` event of code 6
++   holds the X11 keysym that the key types with the modifiers held, and
++   one of code 7 its keycap, the keysym of the key without modifiers in
++   the current layout.  Keysyms of characters beyond Latin-1, other than
++   those of function and keypad keys (``0xffxx``), are in their Unicode
++   form, ``0x1000000`` plus the code point.  evdev leaves these
++   ``EV_MSC`` codes unassigned; the keyboard advertises them only with
++   ``keysyms=on``.
++ * When the host's Caps Lock, Num Lock or Scroll Lock state changes, the
++   keyboard sends ``EV_LED`` events with the new state, so that the
++   guest's lock state follows the host's.
++
++.. parsed-literal::
++    -device virtio-keyboard-pci,keysyms=on
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 322bc6a35d..7bfc22dc19 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -25,6 +25,15 @@
+ #define VIRTIO_ID_NAME_MULTITOUCH   "QEMU Virtio MultiTouch"
+ #define VIRTIO_ID_NAME_TOUCHPAD     "QEMU Virtio Touchpad"
+ 
++/*
++ * With keysyms=on, a keyboard tells the guest what each key types in the
++ * host's layout (QemuInputKeyEvent's keysym and keycap) in EV_MSC events
++ * of two codes evdev leaves unassigned, ahead of the key's EV_KEY; and
++ * the host's lock state in EV_LED events, whenever it changes.
++ */
++#define MSC_QEMU_KEYSYM             0x06
++#define MSC_QEMU_KEYCAP             0x07
++
+ /* ----------------------------------------------------------------- */
+ 
+ static const unsigned short keymap_button[INPUT_BUTTON__MAX] = {
+@@ -90,11 +99,35 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
+ 
+     switch (evt->type) {
+     case INPUT_EVENT_KIND_KEY:
++        if (VIRTIO_INPUT_HID(dev)->keysyms &&
++            (evt->key.keysym || evt->key.keycap)) {
++            event.type  = cpu_to_le16(EV_MSC);
++            event.code  = cpu_to_le16(MSC_QEMU_KEYSYM);
++            event.value = cpu_to_le32(evt->key.keysym);
++            virtio_input_send(vinput, &event);
++            event.code  = cpu_to_le16(MSC_QEMU_KEYCAP);
++            event.value = cpu_to_le32(evt->key.keycap);
++            virtio_input_send(vinput, &event);
++        }
+         event.type  = cpu_to_le16(EV_KEY);
+         event.code  = cpu_to_le16(evt->key.key);
+         event.value = cpu_to_le32(evt->key.down ? 1 : 0);
+         virtio_input_send(vinput, &event);
+         break;
++    case INPUT_EVENT_KIND_LOCKS:
++        if (VIRTIO_INPUT_HID(dev)->keysyms) {
++            static const uint16_t leds[] = { LED_CAPSL, LED_NUML, LED_SCROLLL };
++            const bool on[] = { evt->locks.caps_lock, evt->locks.num_lock,
++                                evt->locks.scroll_lock };
++
++            for (int i = 0; i < ARRAY_SIZE(leds); i++) {
++                event.type  = cpu_to_le16(EV_LED);
++                event.code  = cpu_to_le16(leds[i]);
++                event.value = cpu_to_le32(on[i]);
++                virtio_input_send(vinput, &event);
++            }
++        }
++        break;
+     case INPUT_EVENT_KIND_BTN:
+         /* a wheel's click is a step of it (its release nothing) */
+         if (evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
+@@ -178,6 +211,16 @@ static void virtio_input_hid_realize(DeviceState *dev, Error **errp)
+ {
+     VirtIOInputHID *vhid = VIRTIO_INPUT_HID(dev);
+ 
++    if (vhid->keysyms) {
++        virtio_input_config msc = {
++            .select    = VIRTIO_INPUT_CFG_EV_BITS,
++            .subsel    = EV_MSC,
++            .size      = 1,
++            .u.bitmap  = { (1 << MSC_QEMU_KEYSYM) | (1 << MSC_QEMU_KEYCAP) },
++        };
++
++        virtio_input_add_config(VIRTIO_INPUT(dev), &msc);
++    }
+     vhid->hs = qemu_input_handler_register(dev, vhid->handler);
+     if (vhid->display && vhid->hs) {
+         qemu_input_handler_bind(vhid->hs, vhid->display, vhid->head, NULL);
+@@ -260,7 +303,7 @@ static const TypeInfo virtio_input_hid_info = {
+ 
+ static const QemuInputHandler virtio_keyboard_handler = {
+     .name  = VIRTIO_ID_NAME_KEYBOARD,
+-    .mask  = INPUT_EVENT_MASK_KEY,
++    .mask  = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_LOCKS,
+     .event = virtio_input_handle_event,
+     .sync  = virtio_input_handle_sync,
+ };
+@@ -322,11 +365,21 @@ static void virtio_keyboard_init(Object *obj)
+     virtio_input_add_config(vinput, &ext);
+ }
+ 
++static const Property virtio_keyboard_properties[] = {
++    DEFINE_PROP_BOOL("keysyms", VirtIOInputHID, keysyms, false),
++};
++
++static void virtio_keyboard_class_init(ObjectClass *klass, const void *data)
++{
++    device_class_set_props(DEVICE_CLASS(klass), virtio_keyboard_properties);
++}
++
+ static const TypeInfo virtio_keyboard_info = {
+     .name          = TYPE_VIRTIO_KEYBOARD,
+     .parent        = TYPE_VIRTIO_INPUT_HID,
+     .instance_size = sizeof(VirtIOInputHID),
+     .instance_init = virtio_keyboard_init,
++    .class_init    = virtio_keyboard_class_init,
+ };
+ 
+ /* ----------------------------------------------------------------- */
+diff --git a/include/hw/virtio/virtio-input.h b/include/hw/virtio/virtio-input.h
+index bb2ac574b6..058c252a07 100644
+--- a/include/hw/virtio/virtio-input.h
++++ b/include/hw/virtio/virtio-input.h
+@@ -88,6 +88,7 @@ struct VirtIOInputHID {
+     const QemuInputHandler            *handler;
+     QemuInputHandlerState             *hs;
+     int                               ledstate;
++    bool                              keysyms;   /* virtio-keyboard only */
+ };
+ 
+ /* Two fingers on a touchpad, as the gestures they make. */

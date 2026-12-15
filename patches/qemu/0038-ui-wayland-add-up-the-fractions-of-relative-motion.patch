@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] ui/wayland: add up the fractions of relative motion
+
+Relative motion comes in 1/256ths of a unit, and the fraction was dropped
+from each event: a pointer that moves less than a unit per event, as high
+resolution mice do when moved slowly, did not move at all in the guest.
+Carry the fraction over to the next event.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index b6c2facd8c..bee27ea058 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -158,6 +158,7 @@ struct WlWindow {
+     bool grabbed;
+     struct zwp_locked_pointer_v1 *locked_pointer;
+     struct zwp_relative_pointer_v1 *relative_pointer;
++    double relative_x, relative_y;  /* motion short of a whole unit */
+ };
+ 
+ typedef struct WlOutputRef {
+@@ -1166,9 +1167,17 @@ static void relative_motion(void *data,
+                             wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
+ {
+     WlWindow *win = data;
++    int x, y;
+ 
+-    qemu_input_queue_rel(win->dcl.con, INPUT_AXIS_X, wl_fixed_to_int(dx));
+-    qemu_input_queue_rel(win->dcl.con, INPUT_AXIS_Y, wl_fixed_to_int(dy));
++    /* a slow pointer moves by fractions, which add up */
++    win->relative_x += wl_fixed_to_double(dx);
++    win->relative_y += wl_fixed_to_double(dy);
++    x = win->relative_x;
++    y = win->relative_y;
++    win->relative_x -= x;
++    win->relative_y -= y;
++    qemu_input_queue_rel(win->dcl.con, INPUT_AXIS_X, x);
++    qemu_input_queue_rel(win->dcl.con, INPUT_AXIS_Y, y);
+ }
+ 
+ static const struct zwp_relative_pointer_v1_listener relative_listener = {
+@@ -1210,6 +1219,7 @@ static void window_set_grab(WlWindow *win, bool grab)
+                 wld.relative_pointer_manager, wld.pointer);
+         zwp_relative_pointer_v1_add_listener(win->relative_pointer,
+                                              &relative_listener, win);
++        win->relative_x = win->relative_y = 0;
+     } else {
+         zwp_locked_pointer_v1_destroy(win->locked_pointer);
+         zwp_relative_pointer_v1_destroy(win->relative_pointer);

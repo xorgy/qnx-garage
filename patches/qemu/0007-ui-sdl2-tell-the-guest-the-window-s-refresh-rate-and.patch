@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 12:48:40 -0500
+Subject: [PATCH] ui/sdl2: tell the guest the window's refresh rate, and when
+ it moves
+
+The guest only heard of the window's size, and only on resizes, so it
+assumed a 75 Hz display whatever the monitor ran at.  Report the
+refresh rate of the monitor the window is on too, when the window is
+shown, resized, moved, or moved to another display, and its size in
+pixels of the GL drawable (which differs from SDL's window size on
+scaled outputs).  SDL's display DPI is often made up (96 on Wayland), so
+the physical size stays the device's default.
+
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index 1c97d23a47..607494535e 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -590,6 +590,39 @@ static void handle_mousewheel(SDL_Event *ev)
+     qemu_input_event_sync();
+ }
+ 
++/*
++ * Tells the guest about the window: its size in pixels, and the refresh
++ * rate of the monitor it is on.
++ */
++static void sdl2_update_ui_info(struct sdl2_console *scon)
++{
++    QemuUIInfo info = { 0 };
++    SDL_DisplayMode mode;
++    int w, h, display;
++
++    if (scon->opengl) {
++        SDL_GL_GetDrawableSize(scon->real_window, &w, &h);
++    } else {
++        SDL_GetWindowSize(scon->real_window, &w, &h);
++    }
++    if (w <= 0 || h <= 0) {
++        return;
++    }
++    info.width = w;
++    info.height = h;
++
++    /*
++     * SDL's display DPI is often made up (96 on Wayland), so leave the
++     * physical size to the device's default.
++     */
++    display = SDL_GetWindowDisplayIndex(scon->real_window);
++    if (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 &&
++        mode.refresh_rate > 0) {
++        info.refresh_rate = mode.refresh_rate * 1000; /* [mHz] */
++    }
++    qemu_console_set_ui_info(scon->dcl.con, &info, true);
++}
++
+ static void handle_windowevent(SDL_Event *ev)
+ {
+     struct sdl2_console *scon = get_scon_from_window(ev->window.windowID);
+@@ -601,15 +634,16 @@ static void handle_windowevent(SDL_Event *ev)
+ 
+     switch (ev->window.event) {
+     case SDL_WINDOWEVENT_RESIZED:
+-        {
+-            QemuUIInfo info = {
+-                .width = ev->window.data1,
+-                .height = ev->window.data2,
+-            };
+-            qemu_console_set_ui_info(scon->dcl.con, &info, true);
+-        }
++        sdl2_update_ui_info(scon);
+         sdl2_redraw(scon);
+         break;
++    case SDL_WINDOWEVENT_MOVED:
++#if SDL_VERSION_ATLEAST(2, 0, 18)
++    case SDL_WINDOWEVENT_DISPLAY_CHANGED:
++#endif
++        /* perhaps to a monitor with another refresh rate */
++        sdl2_update_ui_info(scon);
++        break;
+     case SDL_WINDOWEVENT_EXPOSED:
+         sdl2_redraw(scon);
+         break;
+@@ -655,6 +689,7 @@ static void handle_windowevent(SDL_Event *ev)
+         break;
+     case SDL_WINDOWEVENT_SHOWN:
+         scon->hidden = false;
++        sdl2_update_ui_info(scon);
+         break;
+     case SDL_WINDOWEVENT_HIDDEN:
+         scon->hidden = true;

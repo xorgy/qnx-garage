@@ -1,0 +1,1485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:20 -0500
+Subject: [PATCH] venus: add a renderer for QNX
+
+On QNX, Venus talks to devg-virtgpu, a resource manager for virtio-gpu
+devices that serves /dev/virtgpu0 (VN_QNX_DEVICE names another).  Its
+interface, src/virtio/qnx/virtgpu_qnx.h, is a copy of the one devg-virtgpu
+publishes, and offers what the virtgpu DRM driver offers the virtgpu
+renderer, reshaped for QNX:
+
+- Each open of the device is a virtio-gpu context.
+- Blobs are mapped through shared memory handles instead of an mmap of
+  the device.
+- Syncs are timelines kept by the resource manager, which cannot be
+  exported; there are no sync files on QNX.
+- A blob is exported by a token, and a dma-buf is a file of a blob: an
+  open of the device bound to that token, which other processes import.
+  That gives Venus VK_EXT_external_memory_dma_buf on QNX.
+
+devg-virtgpu rounds blobs up to the host's page size, and the host
+refuses a blob larger than the memory it exports, so the renderer reports
+a bo size alignment, and memories that may get a bo are made that large.
+
+QNX has no DRM device nodes, so no VK_EXT_physical_device_drm.  Venus is
+the default Vulkan driver on QNX.
+
+diff --git a/meson.build b/meson.build
+index 80045683dd6..7a359df5576 100644
+--- a/meson.build
++++ b/meson.build
+@@ -290,6 +290,9 @@ if _vulkan_drivers.contains('auto')
+   elif ['darwin', 'windows', 'cygwin', 'haiku'].contains(host_machine.system())
+     # No vulkan driver supports windows or macOS currently
+     _vulkan_drivers = []
++  elif host_machine.system() == 'qnx'
++    # Venus, on the devg-virtgpu resource manager
++    _vulkan_drivers = ['virtio']
+   else
+     error('Unknown OS @0@. Please pass -Dvulkan-drivers to set driver options. Patches gladly accepted to fix this.'.format(
+           host_machine.system()))
+diff --git a/src/virtio/qnx/virtgpu_qnx.h b/src/virtio/qnx/virtgpu_qnx.h
+new file mode 100644
+index 00000000000..c6a095a3b99
+--- /dev/null
++++ b/src/virtio/qnx/virtgpu_qnx.h
+@@ -0,0 +1,425 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ *
++ * The interface of devg-virtgpu, the QNX resource manager for virtio-gpu,
++ * to its clients (such as Mesa's Venus driver, whose QNX port carries a
++ * copy of this file).
++ *
++ * It covers what Linux's virtgpu DRM uAPI offers Venus, reshaped for QNX:
++ *
++ * - Each open() of the device is one virtio-gpu context.  It is created
++ *   by DCMD_VIRTGPU_CONTEXT_INIT and destroyed, with everything it owns,
++ *   on the last close.
++ * - Blob resources are named by per-open handles.  A mappable blob is
++ *   mapped by asking for a shared memory handle, which only the calling
++ *   process can open (mmap_handle()).  Closing the blob revokes the
++ *   mapping.
++ * - Synchronization objects are timelines kept by the resource manager: an
++ *   execbuffer can advance any number of them to a point once its fence on
++ *   the ring signals, and DCMD_VIRTGPU_WAIT blocks until they reach points.
++ * - Displays (scanouts) show blobs.  A context takes a scanout with its first
++ *   flip and keeps it until it releases it, closes the blob shown, or goes
++ *   away; the scanout is then turned off.
++ *
++ * Every structure has a fixed layout with naturally aligned fields.
++ * devctl() returns EOK or an errno value, as usual on QNX.
++ */
++
++#ifndef VIRTGPU_QNX_H
++#define VIRTGPU_QNX_H
++
++#include <stdint.h>
++#include <devctl.h>
++
++#define VIRTGPU_QNX_PATH "/dev/virtgpu0"
++
++/* Bumped on any incompatible change to this file. */
++#define VIRTGPU_QNX_ABI_VERSION 3
++
++/* struct virtgpu_qnx_info::features */
++#define VIRTGPU_QNX_FEATURE_3D (1u << 0)           /* VIRTIO_GPU_F_VIRGL */
++#define VIRTGPU_QNX_FEATURE_RESOURCE_BLOB (1u << 1)
++#define VIRTGPU_QNX_FEATURE_CONTEXT_INIT (1u << 2)
++#define VIRTGPU_QNX_FEATURE_HOST_VISIBLE (1u << 3) /* has a host visible region */
++
++/* Same values as VIRTIO_GPU_BLOB_MEM_* and VIRTIO_GPU_BLOB_FLAG_*. */
++#define VIRTGPU_QNX_BLOB_MEM_HOST3D 0x0002
++#define VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE 0x0001
++#define VIRTGPU_QNX_BLOB_FLAG_USE_SHAREABLE 0x0002
++
++/* Same values as VIRTIO_GPU_MAP_CACHE_*. */
++#define VIRTGPU_QNX_MAP_CACHE_MASK 0x0f
++#define VIRTGPU_QNX_MAP_CACHE_CACHED 0x01
++#define VIRTGPU_QNX_MAP_CACHE_UNCACHED 0x02
++#define VIRTGPU_QNX_MAP_CACHE_WC 0x03
++
++/* The most rings a context can have (virtio-gpu's ring_idx is 8 bits, and
++ * Linux limits it to 64).
++ */
++#define VIRTGPU_QNX_MAX_RINGS 64
++
++struct virtgpu_qnx_info {
++   uint32_t abi_version;
++   uint32_t features;      /* VIRTGPU_QNX_FEATURE_* */
++   uint64_t host_visible_size;
++   uint32_t capset_mask;   /* bit n set: capset id n is available */
++   uint32_t blob_alignment; /* blob sizes are rounded up to this */
++   uint16_t pci_domain;
++   uint8_t pci_bus;
++   uint8_t pci_dev;
++   uint8_t pci_func;
++   uint8_t pad[3];
++};
++
++/* Reply: struct virtgpu_qnx_get_capset, then min(size, capset size)
++ * bytes of the capset.  size is the buffer size on input and the capset's
++ * size on output.
++ */
++struct virtgpu_qnx_get_capset {
++   uint32_t id;
++   uint32_t version;
++   uint32_t size;
++   uint32_t pad;
++};
++
++struct virtgpu_qnx_context_init {
++   uint32_t capset_id;
++   uint32_t num_rings; /* at most VIRTGPU_QNX_MAX_RINGS */
++   char name[64];      /* for the host's logs; need not be terminated */
++};
++
++/* Input: this structure, then cmd_size bytes of commands that the host
++ * executes in the context before creating the blob (Venus allocates the
++ * memory that the blob then exports with them).  Output: the structure.
++ */
++struct virtgpu_qnx_create_blob {
++   uint32_t blob_mem;   /* VIRTGPU_QNX_BLOB_MEM_* */
++   uint32_t blob_flags; /* VIRTGPU_QNX_BLOB_FLAG_* */
++   uint64_t size;
++   uint64_t blob_id;
++   uint32_t cmd_size;
++   /* output */
++   uint32_t handle;
++   uint32_t res_id;
++   uint32_t pad;
++};
++
++struct virtgpu_qnx_handle {
++   uint32_t handle;
++   uint32_t pad;
++};
++
++struct virtgpu_qnx_resource_info {
++   uint32_t handle;
++   /* output */
++   uint32_t res_id;
++   uint32_t blob_mem;
++   uint32_t blob_flags;
++   uint64_t size;
++};
++
++/* Maps a mappable blob into the host visible region, if it is not yet, and
++ * returns a shared memory handle of it for the calling process.
++ */
++struct virtgpu_qnx_map {
++   uint32_t handle;
++   /* output */
++   uint32_t map_info; /* VIRTGPU_QNX_MAP_CACHE_* */
++   uint64_t size;
++   uint64_t shm_handle; /* shm_handle_t, for mmap_handle() */
++};
++
++struct virtgpu_qnx_sync_create {
++   uint64_t initial_value;
++   /* output */
++   uint32_t handle;
++   uint32_t pad;
++};
++
++struct virtgpu_qnx_sync_point {
++   uint32_t handle;
++   uint32_t pad;
++   uint64_t value;
++};
++
++/* Input: this structure, then sync_count struct virtgpu_qnx_sync_point,
++ * then cmd_size bytes of commands.  The commands run on ring ring_idx; once
++ * that is done, each sync is advanced to its point (unless it already is
++ * past it).
++ */
++struct virtgpu_qnx_execbuffer {
++   uint32_t ring_idx;
++   uint32_t sync_count;
++   uint32_t cmd_size;
++   uint32_t pad;
++};
++
++/* Input: this structure, then sync_count struct virtgpu_qnx_sync_point.
++ * Returns EOK once all (or with wait_any, one) of the syncs reached their
++ * points, or ETIMEDOUT.
++ */
++struct virtgpu_qnx_wait {
++   uint64_t timeout_ns; /* relative; UINT64_MAX waits forever */
++   uint32_t sync_count;
++   uint32_t wait_any;
++};
++
++#define VIRTGPU_QNX_MAX_SCANOUTS 16
++
++/* struct virtgpu_qnx_display::subpixel, the layout of the subpixels of the
++ * host display under the scanout's pixels.
++ */
++#define VIRTGPU_QNX_SUBPIXEL_UNKNOWN 0
++#define VIRTGPU_QNX_SUBPIXEL_HORIZONTAL_RGB 1 /* R, G, B left to right */
++#define VIRTGPU_QNX_SUBPIXEL_VERTICAL_RGB 2   /* R, G, B top to bottom */
++
++#define VIRTGPU_QNX_MAX_MODES 16
++
++/* struct virtgpu_qnx_mode::flags */
++#define VIRTGPU_QNX_MODE_PREFERRED (1u << 0)
++
++struct virtgpu_qnx_mode {
++   uint32_t width;
++   uint32_t height;
++   uint32_t refresh_mhz;
++   uint32_t flags; /* VIRTGPU_QNX_MODE_* */
++};
++
++/* struct virtgpu_qnx_display::flags */
++#define VIRTGPU_QNX_DISPLAY_ENABLED (1u << 0) /* connected, with a mode */
++#define VIRTGPU_QNX_DISPLAY_EDID (1u << 1)    /* the fields below came from an EDID */
++
++#define VIRTGPU_QNX_MAX_SCANOUT_FORMATS 128
++
++struct virtgpu_qnx_scanout_format {
++   uint32_t fourcc;   /* DRM_FORMAT_*, e.g. 'XR24' for B8G8R8X8 */
++   uint32_t pad;
++   uint64_t modifier; /* DRM_FORMAT_MOD_*, 0 for linear */
++};
++
++/* A display as the host describes it now.  When the host changes it (the
++ * window it is shown in is resized, or moves to another monitor), the new
++ * mode becomes the preferred one, while the one before stays valid, so
++ * that the guest can switch at its own pace.
++ */
++struct virtgpu_qnx_display {
++   uint32_t flags;    /* VIRTGPU_QNX_DISPLAY_* */
++   /* the preferred mode (the host window's size) */
++   uint32_t width;
++   uint32_t height;
++   /* refresh rate of the preferred mode; 0 if unknown */
++   uint32_t refresh_mhz;
++   /* nonzero for a variable refresh rate display, which refreshes at any
++    * rate from this to refresh_mhz
++    */
++   uint32_t refresh_min_mhz;
++   /* physical size of the mode's area on the host; 0 if unknown */
++   uint32_t width_mm;
++   uint32_t height_mm;
++   uint32_t subpixel; /* VIRTGPU_QNX_SUBPIXEL_* */
++   char make[16];     /* PNP id, e.g. "RHT" */
++   char name[16];
++   char serial[16];
++   /* all modes the display takes, the preferred one first */
++   uint32_t mode_count;
++   uint32_t pad;
++   struct virtgpu_qnx_mode modes[VIRTGPU_QNX_MAX_MODES];
++};
++
++struct virtgpu_qnx_display_info {
++   uint32_t count;      /* scanouts the device has */
++   uint32_t generation; /* changes whenever a display changes */
++   struct virtgpu_qnx_display displays[VIRTGPU_QNX_MAX_SCANOUTS];
++};
++
++/* Input: a scanout; output: the buffers the host shows on it as they are,
++ * without copying them (direct scanout), when they cover the display, best
++ * first; none if the host doesn't say.  They change with the generation of
++ * the displays.
++ */
++struct virtgpu_qnx_scanout_formats {
++   uint32_t scanout;
++   uint32_t count;
++   struct virtgpu_qnx_scanout_format formats[VIRTGPU_QNX_MAX_SCANOUT_FORMATS];
++};
++
++/* Waits until the displays change from generation (as in
++ * virtgpu_qnx_display_info), or the timeout.  Returns EOK or ETIMEDOUT.
++ */
++struct virtgpu_qnx_wait_display {
++   uint32_t generation;
++   uint32_t pad;
++   uint64_t timeout_ns; /* relative; UINT64_MAX waits forever */
++};
++
++/* Input: the scanout; output: its EDID (size bytes), for what
++ * struct virtgpu_qnx_display does not cover.
++ */
++struct virtgpu_qnx_get_edid {
++   uint32_t scanout;
++   uint32_t size;
++   uint8_t edid[1024];
++};
++
++/* Same values as VIRTIO_GPU_FORMAT_*: by bytes in memory, B8G8R8X8 has
++ * blue in the first.
++ */
++#define VIRTGPU_QNX_FORMAT_B8G8R8X8 2
++#define VIRTGPU_QNX_FORMAT_R8G8B8X8 134
++
++/* Shows width x height pixels of a blob, starting at offset, on a scanout,
++ * and flushes them.  Returns once the device shows the blob, so that the
++ * one it showed before is not used any more, with seq to wait for the
++ * flush with DCMD_VIRTGPU_WAIT_FLIP.  With a few flushes of the scanout
++ * still unfinished, it first waits for the oldest (EINTR if the client is
++ * unblocked meanwhile).
++ */
++struct virtgpu_qnx_flip {
++   uint32_t scanout;
++   uint32_t handle; /* a blob */
++   uint32_t format; /* VIRTGPU_QNX_FORMAT_* */
++   uint32_t width;
++   uint32_t height;
++   uint32_t stride;
++   uint32_t offset;
++   uint32_t pad;
++   /* The blob's layout: DRM_FORMAT_MOD_* (0 for linear).  Others than
++    * linear need the host to say it shows them (scanout_formats).
++    */
++   uint64_t modifier;
++   /* output */
++   uint64_t seq;
++};
++
++/* A flip showing a rectangle of the image (DCMD_VIRTGPU_FLIP_RECT): flip
++ * describes the whole image (width and height its size, offset where it
++ * starts), src the part of it shown (the scanout's size: the host scales
++ * it to its window).  A flip of all of it is DCMD_VIRTGPU_FLIP.  (Hosts'
++ * GPU drivers can refuse a part of an image described as an image of its
++ * own: the size its memory was made for must stay.)
++ */
++struct virtgpu_qnx_flip_rect {
++   struct virtgpu_qnx_flip flip;
++   uint32_t src_x, src_y, src_w, src_h;
++};
++
++/* Returns EOK once the host has drawn the flip seq on the scanout (or a
++ * later one, or the scanout was turned off), else ETIMEDOUT.  Hosts that
++ * report draws pace flips to their display this way; others complete
++ * flips right away.
++ */
++struct virtgpu_qnx_wait_flip {
++   uint32_t scanout;
++   /* nonzero: DCMD_VIRTGPU_CANCEL_WAIT with it ends the wait (EINTR) */
++   uint32_t token;
++   uint64_t seq;
++   uint64_t timeout_ns; /* relative; UINT64_MAX waits forever */
++};
++
++/* Blobs shared between contexts (processes), as Linux's dma-bufs are.
++ * A blob's token (DCMD_VIRTGPU_EXPORT) names its resource to other
++ * contexts, which make blobs of it with DCMD_VIRTGPU_IMPORT; the resource
++ * goes when the last context's blob of it is closed.  The token is the
++ * same each time, and can't be guessed: whoever has it may use the blob.
++ */
++struct virtgpu_qnx_export {
++   uint32_t handle;
++   uint32_t pad;
++   uint64_t token; /* output */
++};
++
++/* Input: a token.  Output: the context's blob of it (the one it has
++ * already, if it has one), as DCMD_VIRTGPU_CREATE_BLOB would say.
++ */
++struct virtgpu_qnx_import {
++   uint64_t token;
++   uint32_t handle;
++   uint32_t res_id;
++   uint64_t size;
++   uint32_t blob_flags;
++   uint32_t pad;
++};
++
++/* A resource's file: an open of the device bound to an exported resource
++ * (DCMD_VIRTGPU_BIND, with its token, before anything else), which keeps
++ * the resource until it (and its dups) are closed, and tells whoever has
++ * it (DCMD_VIRTGPU_BOUND) what the resource is and its token.  That is
++ * how it can be given to another process, as a file descriptor: as QNX
++ * Screen gives its clients their buffers' (WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD).
++ */
++struct virtgpu_qnx_bound {
++   uint64_t token;
++   uint64_t size;     /* output, as the rest */
++   uint32_t res_id;
++   uint32_t blob_flags;
++   uint64_t modifier; /* the layout the device was told of it (0: linear) */
++};
++
++#define VIRTGPU_QNX_DCMD(n) (0x700 + (n))
++
++#define DCMD_VIRTGPU_GET_INFO                                                \
++   __DIOF(_DCMD_MISC, VIRTGPU_QNX_DCMD(0), struct virtgpu_qnx_info)
++#define DCMD_VIRTGPU_GET_CAPSET                                              \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(1), struct virtgpu_qnx_get_capset)
++#define DCMD_VIRTGPU_CONTEXT_INIT                                            \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(2), struct virtgpu_qnx_context_init)
++#define DCMD_VIRTGPU_CREATE_BLOB                                             \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(3), struct virtgpu_qnx_create_blob)
++#define DCMD_VIRTGPU_CLOSE                                                   \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(4), struct virtgpu_qnx_handle)
++#define DCMD_VIRTGPU_RESOURCE_INFO                                           \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(5), struct virtgpu_qnx_resource_info)
++#define DCMD_VIRTGPU_MAP                                                     \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(6), struct virtgpu_qnx_map)
++#define DCMD_VIRTGPU_SYNC_CREATE                                             \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(7), struct virtgpu_qnx_sync_create)
++#define DCMD_VIRTGPU_SYNC_DESTROY                                            \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(8), struct virtgpu_qnx_handle)
++/* Reads (value output) or sets the current value; reset sets it to 0 and
++ * forgets pending signals.
++ */
++#define DCMD_VIRTGPU_SYNC_READ                                               \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(9), struct virtgpu_qnx_sync_point)
++#define DCMD_VIRTGPU_SYNC_WRITE                                              \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(10), struct virtgpu_qnx_sync_point)
++#define DCMD_VIRTGPU_SYNC_RESET                                              \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(11), struct virtgpu_qnx_handle)
++#define DCMD_VIRTGPU_EXECBUFFER                                              \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(12), struct virtgpu_qnx_execbuffer)
++#define DCMD_VIRTGPU_WAIT                                                    \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(13), struct virtgpu_qnx_wait)
++#define DCMD_VIRTGPU_DISPLAY_INFO                                            \
++   __DIOF(_DCMD_MISC, VIRTGPU_QNX_DCMD(14), struct virtgpu_qnx_display_info)
++#define DCMD_VIRTGPU_GET_EDID                                                \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(15), struct virtgpu_qnx_get_edid)
++#define DCMD_VIRTGPU_FLIP                                                    \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(16), struct virtgpu_qnx_flip)
++#define DCMD_VIRTGPU_WAIT_FLIP                                               \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(17), struct virtgpu_qnx_wait_flip)
++/* Turns a scanout this context has off (handle is the scanout). */
++#define DCMD_VIRTGPU_RELEASE_SCANOUT                                         \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(18), struct virtgpu_qnx_handle)
++#define DCMD_VIRTGPU_WAIT_DISPLAY                                            \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(19), struct virtgpu_qnx_wait_display)
++/* Ends the context's DCMD_VIRTGPU_WAIT_FLIPs with the token (the handle),
++ * which return EINTR: for a swapchain that goes, whose flips nothing waits
++ * for any more.
++ */
++#define DCMD_VIRTGPU_CANCEL_WAIT                                             \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(20), struct virtgpu_qnx_handle)
++#define DCMD_VIRTGPU_SCANOUT_FORMATS                                         \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(21), struct virtgpu_qnx_scanout_formats)
++
++#define DCMD_VIRTGPU_EXPORT                                                  \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(22), struct virtgpu_qnx_export)
++#define DCMD_VIRTGPU_IMPORT                                                  \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(23), struct virtgpu_qnx_import)
++#define DCMD_VIRTGPU_BIND                                                    \
++   __DIOT(_DCMD_MISC, VIRTGPU_QNX_DCMD(24), struct virtgpu_qnx_bound)
++#define DCMD_VIRTGPU_BOUND                                                   \
++   __DIOF(_DCMD_MISC, VIRTGPU_QNX_DCMD(25), struct virtgpu_qnx_bound)
++#define DCMD_VIRTGPU_FLIP_RECT                                               \
++   __DIOTF(_DCMD_MISC, VIRTGPU_QNX_DCMD(26), struct virtgpu_qnx_flip_rect)
++
++#endif /* VIRTGPU_QNX_H */
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index ff48d2403d5..ce3e5914323 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -136,6 +136,10 @@ if system_has_kms_drm
+   vn_deps += dep_libdrm
+ endif
+ 
++if host_machine.system() == 'qnx'
++  libvn_files += files('vn_renderer_qnx.c')
++endif
++
+ if with_platform_wayland or with_platform_x11 or \
+    (system_has_kms_drm and not with_platform_android) or \
+    with_platform_windows
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 86235f6ae13..be3f107a3e3 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -52,7 +52,11 @@
+ #if DETECT_OS_WINDOWS
+ #include <processthreadsapi.h>
+ #else
++#if DETECT_OS_QNX
++#include <process.h>
++#else
+ #include <sys/syscall.h>
++#endif
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/libsync.h"
+@@ -648,6 +652,8 @@ vn_gettid(void)
+    return syscall(SYS_thr_self);
+ #elif DETECT_OS_WINDOWS
+    return GetCurrentThreadId();
++#elif DETECT_OS_QNX
++   return gettid();
+ #else
+    return syscall(SYS_gettid);
+ #endif
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 231408967af..6fe370204f1 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -322,6 +322,17 @@ vn_device_memory_alloc(struct vn_device *dev,
+       mem_vk->export_handle_types = renderer_handle_type;
+    }
+ 
++   /* A memory that may get a bo must be as large as the bo. */
++   const uint32_t bo_align = dev->renderer->info.bo_size_alignment;
++   VkMemoryAllocateInfo aligned_info;
++   if (bo_align && (host_visible || export_alloc) &&
++       (alloc_info->allocationSize & (bo_align - 1))) {
++      aligned_info = *alloc_info;
++      aligned_info.allocationSize =
++         align64(alloc_info->allocationSize, bo_align);
++      alloc_info = &aligned_info;
++   }
++
+    if (has_guest_vram && (host_visible || export_alloc)) {
+       return vn_device_memory_alloc_guest_vram(dev, mem, alloc_info);
+    } else if (export_alloc) {
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 788a8e51e1a..88aaa7336ff 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1221,6 +1221,9 @@ vn_physical_device_get_native_extensions(
+    exts->KHR_map_memory2 = true;
+ #if !DETECT_OS_WINDOWS
+    exts->EXT_map_memory_placed = true;
++#endif
++#if !DETECT_OS_WINDOWS && !DETECT_OS_QNX
++   /* QNX has no DRM device nodes. */
+    exts->EXT_physical_device_drm = true;
+ #endif
+    /* use common implementation */
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index ea224ead2b4..1e7402dd5a8 100644
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -70,6 +70,11 @@ struct vn_renderer_info {
+    bool has_implicit_fencing;
+    bool has_guest_vram;
+ 
++   /* If not 0, the renderer rounds the sizes of the bos of memories up to
++    * this (a power of two), so that the memories must be that large too.
++    */
++   uint32_t bo_size_alignment;
++
+    uint32_t max_timeline_count;
+ 
+    /* hw capset */
+@@ -220,6 +225,13 @@ vn_renderer_create_virtgpu(struct vn_instance *instance,
+                            struct vn_renderer **renderer);
+ #endif
+ 
++#if DETECT_OS_QNX
++VkResult
++vn_renderer_create_qnx(struct vn_instance *instance,
++                       const VkAllocationCallbacks *alloc,
++                       struct vn_renderer **renderer);
++#endif
++
+ VkResult
+ vn_renderer_create_vtest(struct vn_instance *instance,
+                          const VkAllocationCallbacks *alloc,
+@@ -230,7 +242,19 @@ vn_renderer_create(struct vn_instance *instance,
+                    const VkAllocationCallbacks *alloc,
+                    struct vn_renderer **renderer)
+ {
+-#ifdef HAVE_LIBDRM
++#if DETECT_OS_QNX
++   VkResult result;
++   if (VN_DEBUG(VTEST)) {
++      result = vn_renderer_create_vtest(instance, alloc, renderer);
++      if (result != VK_SUCCESS)
++         result = vn_renderer_create_qnx(instance, alloc, renderer);
++   } else {
++      result = vn_renderer_create_qnx(instance, alloc, renderer);
++      if (result != VK_SUCCESS)
++         result = vn_renderer_create_vtest(instance, alloc, renderer);
++   }
++   return result;
++#elif defined(HAVE_LIBDRM)
+    VkResult result;
+    if (VN_DEBUG(VTEST)) {
+       result = vn_renderer_create_vtest(instance, alloc, renderer);
+diff --git a/src/virtio/vulkan/vn_renderer_qnx.c b/src/virtio/vulkan/vn_renderer_qnx.c
+new file mode 100644
+index 00000000000..15ecf12eeb4
+--- /dev/null
++++ b/src/virtio/vulkan/vn_renderer_qnx.c
+@@ -0,0 +1,880 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * The renderer on QNX, through devg-virtgpu, a virtio-gpu resource manager
++ * whose interface is virtio/qnx/virtgpu_qnx.h.  It offers what the virtgpu
++ * DRM driver offers vn_renderer_virtgpu.c, with these differences:
++ *
++ * - Blobs are mapped through shared memory handles instead of an mmap of
++ *   the device.
++ * - Syncs are timelines kept by the resource manager instead of DRM
++ *   syncobjs, and cannot be exported.  There are no sync files.
++ * - A dma-buf is a file of a blob (see qnx_bo_export_dma_buf).
++ */
++
++#include "virtio/qnx/virtgpu_qnx.h"
++#include "virtio/virtio-gpu/venus_hw.h"
++#include <devctl.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include "util/sparse_array.h"
++#include "util/u_process.h"
++
++#include "vn_renderer_internal.h"
++
++#define VIRTGPU_PCI_VENDOR_ID 0x1af4
++#define VIRTGPU_PCI_DEVICE_ID 0x1050
++
++/* Venus's capset (VIRTGPU_DRM_CAPSET_VENUS) */
++#define QNX_CAPSET_VENUS 4
++
++struct qnx_shmem {
++   struct vn_renderer_shmem base;
++   uint32_t handle;
++};
++
++struct qnx_bo {
++   struct vn_renderer_bo base;
++   uint32_t handle;
++   uint32_t blob_flags;
++};
++
++struct qnx_gpu {
++   struct vn_renderer base;
++
++   struct vn_instance *instance;
++   const char *path; /* of the device */
++   int fd;
++
++   struct virtgpu_qnx_info dev_info;
++
++   struct {
++      uint32_t id;
++      uint32_t version;
++      struct virgl_renderer_capset_venus data;
++   } capset;
++
++   /* Indexed by the resource manager's handles, which it reuses. */
++   struct util_sparse_array shmem_array;
++   struct util_sparse_array bo_array;
++
++   /* Serializes imports (qnx_bo_import_token) with bo destruction: a blob
++    * imported again gets the bo it already has, which may be going away.
++    */
++   mtx_t import_mutex;
++
++   struct vn_renderer_shmem_cache shmem_cache;
++};
++
++static int
++qnx_devctl(struct qnx_gpu *gpu, int dcmd, void *data, size_t size)
++{
++   /* devctl returns an errno value rather than setting errno. */
++   const int ret = devctl(gpu->fd, dcmd, data, size, NULL);
++   if (ret)
++      errno = ret;
++   return ret;
++}
++
++/* Sends parts[0..count) and receives the first part back. */
++static int
++qnx_devctlv(struct qnx_gpu *gpu,
++            int dcmd,
++            const struct iovec *parts,
++            int count,
++            bool reply)
++{
++   const int ret = devctlv(gpu->fd, dcmd, count, reply ? 1 : 0, parts,
++                           reply ? parts : NULL, NULL);
++   if (ret)
++      errno = ret;
++   return ret;
++}
++
++static uint32_t
++qnx_create_blob(struct qnx_gpu *gpu,
++                const struct vn_renderer_submit_batch *batch,
++                uint32_t blob_flags,
++                size_t size,
++                uint64_t blob_id,
++                uint32_t *res_id)
++{
++   struct virtgpu_qnx_create_blob args = {
++      .blob_mem = VIRTGPU_QNX_BLOB_MEM_HOST3D,
++      .blob_flags = blob_flags,
++      .size = size,
++      .blob_id = blob_id,
++      .cmd_size = batch ? batch->cs_size : 0,
++   };
++   struct iovec parts[2] = {
++      { .iov_base = &args, .iov_len = sizeof(args) },
++      { .iov_base = batch ? (void *)batch->cs_data : NULL,
++        .iov_len = batch ? batch->cs_size : 0 },
++   };
++
++   if (qnx_devctlv(gpu, DCMD_VIRTGPU_CREATE_BLOB, parts,
++                   args.cmd_size ? 2 : 1, true)) {
++      vn_log(gpu->instance,
++             "CREATE_BLOB failed: flags=%u, size=%zu, id=%" PRIu64 ", err=%s",
++             blob_flags, size, blob_id, strerror(errno));
++      return 0;
++   }
++
++   *res_id = args.res_id;
++   return args.handle;
++}
++
++static void
++qnx_close(struct qnx_gpu *gpu, uint32_t handle)
++{
++   struct virtgpu_qnx_handle args = { .handle = handle };
++   ASSERTED const int ret =
++      qnx_devctl(gpu, DCMD_VIRTGPU_CLOSE, &args, sizeof(args));
++   assert(!ret);
++}
++
++static void *
++qnx_map(struct qnx_gpu *gpu, uint32_t handle, size_t size, void *placed_addr)
++{
++   struct virtgpu_qnx_map args = { .handle = handle };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_MAP, &args, sizeof(args))) {
++      vn_log(gpu->instance, "MAP failed: handle=%u, err=%s", handle,
++             strerror(errno));
++      return NULL;
++   }
++
++   int prot = PROT_READ | PROT_WRITE;
++   switch (args.map_info & VIRTGPU_QNX_MAP_CACHE_MASK) {
++   case VIRTGPU_QNX_MAP_CACHE_UNCACHED:
++   case VIRTGPU_QNX_MAP_CACHE_WC:
++      prot |= PROT_NOCACHE;
++      break;
++   default:
++      break;
++   }
++
++   void *ptr = mmap_handle(placed_addr, size, prot,
++                           MAP_SHARED | (placed_addr ? MAP_FIXED : 0),
++                           (shm_handle_t)args.shm_handle, 0);
++   if (ptr == MAP_FAILED) {
++      vn_log(gpu->instance, "mmap_handle failed: handle=%u, size=%zu, err=%s",
++             handle, size, strerror(errno));
++      return NULL;
++   }
++   return ptr;
++}
++
++/* ----- syncs ----------------------------------------------------------- */
++
++static VkResult
++qnx_sync_write(struct vn_renderer *renderer,
++               struct vn_renderer_sync *sync,
++               uint64_t val)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_sync_point args = {
++      .handle = sync->syncobj_handle,
++      .value = val,
++   };
++   return qnx_devctl(gpu, DCMD_VIRTGPU_SYNC_WRITE, &args, sizeof(args))
++             ? VK_ERROR_OUT_OF_DEVICE_MEMORY
++             : VK_SUCCESS;
++}
++
++static VkResult
++qnx_sync_read(struct vn_renderer *renderer,
++              struct vn_renderer_sync *sync,
++              uint64_t *val)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_sync_point args = { .handle = sync->syncobj_handle };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_SYNC_READ, &args, sizeof(args)))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   *val = args.value;
++   return VK_SUCCESS;
++}
++
++static VkResult
++qnx_sync_reset(struct vn_renderer *renderer, struct vn_renderer_sync *sync)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_handle args = { .handle = sync->syncobj_handle };
++   return qnx_devctl(gpu, DCMD_VIRTGPU_SYNC_RESET, &args, sizeof(args))
++             ? VK_ERROR_OUT_OF_DEVICE_MEMORY
++             : VK_SUCCESS;
++}
++
++static int
++qnx_sync_export_syncobj(struct vn_renderer *renderer,
++                        struct vn_renderer_sync *sync,
++                        bool sync_file)
++{
++   /* There are no sync files or syncobjs to export to. */
++   return -1;
++}
++
++static void
++qnx_sync_destroy(struct vn_renderer *renderer, struct vn_renderer_sync *sync)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_handle args = { .handle = sync->syncobj_handle };
++   qnx_devctl(gpu, DCMD_VIRTGPU_SYNC_DESTROY, &args, sizeof(args));
++   free(sync);
++}
++
++static VkResult
++qnx_sync_create_from_syncobj(struct vn_renderer *renderer,
++                             int fd,
++                             bool sync_file,
++                             struct vn_renderer_sync **out_sync)
++{
++   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++}
++
++static VkResult
++qnx_sync_create(struct vn_renderer *renderer,
++                uint64_t initial_val,
++                struct vn_renderer_sync **out_sync)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   struct vn_renderer_sync *sync = calloc(1, sizeof(*sync));
++   if (!sync)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct virtgpu_qnx_sync_create args = { .initial_value = initial_val };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_SYNC_CREATE, &args, sizeof(args))) {
++      free(sync);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   sync->syncobj_handle = args.handle;
++   *out_sync = sync;
++   return VK_SUCCESS;
++}
++
++/* ----- bos ------------------------------------------------------------- */
++
++static void
++qnx_bo_invalidate(struct vn_renderer *renderer,
++                  struct vn_renderer_bo *bo,
++                  VkDeviceSize offset,
++                  VkDeviceSize size)
++{
++   /* nop: the host visible region is coherent */
++}
++
++static void
++qnx_bo_flush(struct vn_renderer *renderer,
++             struct vn_renderer_bo *bo,
++             VkDeviceSize offset,
++             VkDeviceSize size)
++{
++   /* nop: the host visible region is coherent */
++}
++
++static void *
++qnx_bo_map(struct vn_renderer *renderer,
++           struct vn_renderer_bo *_bo,
++           void *placed_addr)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct qnx_bo *bo = (struct qnx_bo *)_bo;
++   const bool mappable = bo->blob_flags & VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE;
++
++   /* not thread-safe but is fine */
++   if (!bo->base.mmap_ptr && mappable) {
++      bo->base.mmap_ptr =
++         qnx_map(gpu, bo->handle, bo->base.mmap_size, placed_addr);
++   }
++
++   return bo->base.mmap_ptr;
++}
++
++/* The token by which other devg-virtgpu contexts (processes) import a bo's
++ * blob (DCMD_VIRTGPU_EXPORT), or 0 on failure.
++ */
++static uint64_t
++qnx_bo_export_token(struct qnx_gpu *gpu, struct vn_renderer_bo *bo)
++{
++   struct virtgpu_qnx_export args = { .handle =
++                                         ((struct qnx_bo *)bo)->handle };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_EXPORT, &args, sizeof(args))) {
++      vn_log(gpu->instance, "EXPORT failed: handle=%u, err=%s", args.handle,
++             strerror(errno));
++      return 0;
++   }
++   return args.token;
++}
++
++/*
++ * A bo's dma-buf is a file of its blob: an open of the device bound to the
++ * blob's export token (DCMD_VIRTGPU_BIND).  It keeps the blob alive, can be
++ * passed to other processes like any file descriptor, and is imported by
++ * the token it reports (DCMD_VIRTGPU_BOUND).  QNX Screen hands the memory of
++ * its buffers to clients the same way.
++ */
++static int
++qnx_bo_export_dma_buf(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_bound bind = { .token = qnx_bo_export_token(gpu, bo) };
++   if (!bind.token)
++      return -1;
++
++   const int fd = open(gpu->path, O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return -1;
++   const int err = devctl(fd, DCMD_VIRTGPU_BIND, &bind, sizeof(bind), NULL);
++   if (err) {
++      vn_log(gpu->instance, "BIND failed: %s", strerror(err));
++      close(fd);
++      return -1;
++   }
++   return fd;
++}
++
++static int
++qnx_bo_export_sync_file(struct vn_renderer *renderer,
++                        struct vn_renderer_bo *bo)
++{
++   return -1;
++}
++
++static bool
++qnx_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct qnx_bo *bo = (struct qnx_bo *)_bo;
++
++   mtx_lock(&gpu->import_mutex);
++   /* An import may have revived it, or freed it already (handle 0), since
++    * its refcount dropped.
++    */
++   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->handle) {
++      mtx_unlock(&gpu->import_mutex);
++      return false;
++   }
++
++   if (bo->base.mmap_ptr)
++      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++
++   /* Clear the handle before closing it: the resource manager reuses
++    * handles.
++    */
++   const uint32_t handle = bo->handle;
++   bo->handle = 0;
++   qnx_close(gpu, handle);
++   mtx_unlock(&gpu->import_mutex);
++   return true;
++}
++
++/* The bo of a blob another context exported, at least size bytes, mapped
++ * if flags are host visible.
++ */
++static VkResult
++qnx_bo_import_token(struct qnx_gpu *gpu,
++                    uint64_t token,
++                    VkDeviceSize size,
++                    VkMemoryPropertyFlags flags,
++                    struct vn_renderer_bo **out_bo)
++{
++   if (!token)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   mtx_lock(&gpu->import_mutex);
++   struct virtgpu_qnx_import args = { .token = token };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_IMPORT, &args, sizeof(args))) {
++      mtx_unlock(&gpu->import_mutex);
++      vn_log(gpu->instance, "IMPORT failed: err=%s", strerror(errno));
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   if (args.size < size) {
++      mtx_unlock(&gpu->import_mutex);
++      vn_log(gpu->instance,
++             "IMPORT: blob of %" PRIu64 " bytes, %" PRIu64 " wanted",
++             args.size, (uint64_t)size);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   /* Mappable if the memory type is host visible and the blob is. */
++   uint32_t blob_flags = args.blob_flags;
++   if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++      blob_flags &= ~VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE;
++
++   struct qnx_bo *bo = util_sparse_array_get(&gpu->bo_array, args.handle);
++   /* Importing a token again gives the same handle: a live bo with that
++    * handle is the blob's.
++    */
++   if (bo->handle == args.handle) {
++      vn_refcount_fetch_add_relaxed(&bo->base.refcount, 1);
++   } else {
++      *bo = (struct qnx_bo){
++         .base = {
++            .refcount = VN_REFCOUNT_INIT(1),
++            .res_id = args.res_id,
++            .mmap_size = args.size,
++         },
++         .handle = args.handle,
++         .blob_flags = blob_flags,
++      };
++   }
++   mtx_unlock(&gpu->import_mutex);
++
++   *out_bo = &bo->base;
++   return VK_SUCCESS;
++}
++
++/* See qnx_bo_export_dma_buf(). */
++static VkResult
++qnx_bo_create_from_dma_buf(struct vn_renderer *renderer,
++                           VkDeviceSize size,
++                           int fd,
++                           VkMemoryPropertyFlags flags,
++                           struct vn_renderer_bo **out_bo)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct virtgpu_qnx_bound bound;
++   if (devctl(fd, DCMD_VIRTGPU_BOUND, &bound, sizeof(bound), NULL))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   return qnx_bo_import_token(gpu, bound.token, size, flags, out_bo);
++}
++
++static VkResult
++qnx_bo_create_from_device_memory(
++   struct vn_renderer *renderer,
++   struct vn_renderer_submit_batch *batch,
++   VkDeviceSize size,
++   vn_object_id mem_id,
++   VkMemoryPropertyFlags flags,
++   VkExternalMemoryHandleTypeFlags external_handles,
++   struct vn_renderer_bo **out_bo)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   uint32_t blob_flags = 0;
++   if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++      blob_flags |= VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE;
++   if (external_handles)
++      blob_flags |= VIRTGPU_QNX_BLOB_FLAG_USE_SHAREABLE;
++
++   uint32_t res_id;
++   const uint32_t handle =
++      qnx_create_blob(gpu, batch, blob_flags, size, mem_id, &res_id);
++   if (!handle)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct qnx_bo *bo = util_sparse_array_get(&gpu->bo_array, handle);
++   *bo = (struct qnx_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .handle = handle,
++      .blob_flags = blob_flags,
++   };
++
++   *out_bo = &bo->base;
++   return VK_SUCCESS;
++}
++
++/* ----- shmems ---------------------------------------------------------- */
++
++static void
++qnx_shmem_destroy_now(struct vn_renderer *renderer,
++                      struct vn_renderer_shmem *_shmem)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++   struct qnx_shmem *shmem = (struct qnx_shmem *)_shmem;
++
++   munmap(shmem->base.mmap_ptr, shmem->base.mmap_size);
++   qnx_close(gpu, shmem->handle);
++}
++
++static void
++qnx_shmem_destroy(struct vn_renderer *renderer,
++                  struct vn_renderer_shmem *shmem)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   if (vn_renderer_shmem_cache_add(&gpu->shmem_cache, shmem))
++      return;
++
++   qnx_shmem_destroy_now(&gpu->base, shmem);
++}
++
++static struct vn_renderer_shmem *
++qnx_shmem_create(struct vn_renderer *renderer, size_t size)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   struct vn_renderer_shmem *cached_shmem =
++      vn_renderer_shmem_cache_get(&gpu->shmem_cache, size);
++   if (cached_shmem) {
++      cached_shmem->refcount = VN_REFCOUNT_INIT(1);
++      return cached_shmem;
++   }
++
++   /* A mappable HOST3D blob with blob id 0 is host shared memory (see
++    * virtgpu_init_shmem_blob_mem).
++    */
++   uint32_t res_id;
++   const uint32_t handle = qnx_create_blob(
++      gpu, NULL, VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE, size, 0, &res_id);
++   if (!handle)
++      return NULL;
++
++   void *ptr = qnx_map(gpu, handle, size, NULL);
++   if (!ptr) {
++      qnx_close(gpu, handle);
++      return NULL;
++   }
++
++   struct qnx_shmem *shmem = util_sparse_array_get(&gpu->shmem_array, handle);
++   *shmem = (struct qnx_shmem){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++         .mmap_ptr = ptr,
++      },
++      .handle = handle,
++   };
++
++   return &shmem->base;
++}
++
++/* ----- submission ------------------------------------------------------ */
++
++static VkResult
++qnx_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   STACK_ARRAY(struct virtgpu_qnx_sync_point, points, wait->sync_count);
++   for (uint32_t i = 0; i < wait->sync_count; i++) {
++      points[i] = (struct virtgpu_qnx_sync_point){
++         .handle = wait->syncs[i]->syncobj_handle,
++         .value = wait->sync_values[i],
++      };
++   }
++
++   struct virtgpu_qnx_wait args = {
++      .timeout_ns = wait->timeout,
++      .sync_count = wait->sync_count,
++      .wait_any = wait->wait_any,
++   };
++   const struct iovec parts[2] = {
++      { .iov_base = &args, .iov_len = sizeof(args) },
++      { .iov_base = points, .iov_len = sizeof(*points) * wait->sync_count },
++   };
++
++   int ret;
++   do {
++      ret = qnx_devctlv(gpu, DCMD_VIRTGPU_WAIT, parts, 2, false);
++      /* Restart waits that a signal interrupted.  A long timeout restarts
++       * from scratch, which is fine for Vulkan's semantics.
++       */
++   } while (ret == EINTR);
++
++   STACK_ARRAY_FINISH(points);
++
++   if (ret == ETIMEDOUT)
++      return VK_TIMEOUT;
++   return ret ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++}
++
++static VkResult
++qnx_submit(struct vn_renderer *renderer,
++           const struct vn_renderer_submit_batch *batch)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   STACK_ARRAY(struct virtgpu_qnx_sync_point, points, batch->sync_count);
++   for (uint32_t i = 0; i < batch->sync_count; i++) {
++      points[i] = (struct virtgpu_qnx_sync_point){
++         .handle = batch->syncs[i]->syncobj_handle,
++         .value = batch->sync_values[i],
++      };
++   }
++
++   struct virtgpu_qnx_execbuffer args = {
++      .ring_idx = batch->ring_idx,
++      .sync_count = batch->sync_count,
++      .cmd_size = batch->cs_size,
++   };
++   const struct iovec parts[3] = {
++      { .iov_base = &args, .iov_len = sizeof(args) },
++      { .iov_base = points, .iov_len = sizeof(*points) * batch->sync_count },
++      { .iov_base = (void *)batch->cs_data, .iov_len = batch->cs_size },
++   };
++   const int ret = qnx_devctlv(gpu, DCMD_VIRTGPU_EXECBUFFER, parts, 3, false);
++
++   STACK_ARRAY_FINISH(points);
++
++   if (ret)
++      vn_log(gpu->instance, "EXECBUFFER failed: %s", strerror(ret));
++   return ret ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++}
++
++/* ----- initialization -------------------------------------------------- */
++
++static void
++qnx_init_renderer_info(struct qnx_gpu *gpu)
++{
++   struct vn_renderer_info *info = &gpu->base.info;
++
++   /* No DRM nodes on QNX. */
++   info->drm.props = (VkPhysicalDeviceDrmPropertiesEXT){
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
++   };
++
++   info->pci.vendor_id = VIRTGPU_PCI_VENDOR_ID;
++   info->pci.device_id = VIRTGPU_PCI_DEVICE_ID;
++   info->pci.has_bus_info = true;
++   info->pci.props = (VkPhysicalDevicePCIBusInfoPropertiesEXT){
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
++      .pciDomain = gpu->dev_info.pci_domain,
++      .pciBus = gpu->dev_info.pci_bus,
++      .pciDevice = gpu->dev_info.pci_dev,
++      .pciFunction = gpu->dev_info.pci_func,
++   };
++
++   info->has_dma_buf_import = true;
++   info->has_external_sync = false;
++   info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
++   info->has_implicit_fencing = false;
++
++   const struct virgl_renderer_capset_venus *capset = &gpu->capset.data;
++   info->wire_format_version = capset->wire_format_version;
++   info->vk_xml_version = capset->vk_xml_version;
++   info->vk_ext_command_serialization_spec_version =
++      capset->vk_ext_command_serialization_spec_version;
++   info->vk_mesa_venus_protocol_spec_version =
++      capset->vk_mesa_venus_protocol_spec_version;
++
++   STATIC_ASSERT(sizeof(info->vk_extension_mask) >=
++                 sizeof(capset->vk_extension_mask1));
++   memcpy(info->vk_extension_mask, capset->vk_extension_mask1,
++          sizeof(capset->vk_extension_mask1));
++
++   info->max_timeline_count = VIRTGPU_QNX_MAX_RINGS;
++
++   /* devg-virtgpu rounds blobs up to the host's pages (or a guess at them);
++    * the host refuses blobs larger than the memory they export.
++    */
++   if (gpu->dev_info.blob_alignment > 1)
++      info->bo_size_alignment = gpu->dev_info.blob_alignment;
++
++   /* All allocations come from the host visible region. */
++   if (capset->use_guest_vram)
++      info->has_guest_vram = true;
++}
++
++static void
++qnx_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
++{
++   struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
++
++   vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
++
++   if (gpu->fd >= 0)
++      close(gpu->fd);
++
++   util_sparse_array_finish(&gpu->shmem_array);
++   util_sparse_array_finish(&gpu->bo_array);
++   mtx_destroy(&gpu->import_mutex);
++
++   vk_free(alloc, gpu);
++}
++
++static VkResult
++qnx_init_device(struct qnx_gpu *gpu)
++{
++   const char *path = os_get_option("VN_QNX_DEVICE");
++   if (!path)
++      path = VIRTGPU_QNX_PATH;
++   gpu->path = path;
++
++   gpu->fd = open(path, O_RDWR | O_CLOEXEC);
++   if (gpu->fd < 0) {
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "failed to open %s: %s", path,
++                strerror(errno));
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   struct virtgpu_qnx_info *info = &gpu->dev_info;
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_GET_INFO, info, sizeof(*info)) ||
++       info->abi_version != VIRTGPU_QNX_ABI_VERSION) {
++      vn_log(gpu->instance, "%s: unsupported resource manager (ABI %u)", path,
++             info->abi_version);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   const uint32_t required =
++      VIRTGPU_QNX_FEATURE_3D | VIRTGPU_QNX_FEATURE_RESOURCE_BLOB |
++      VIRTGPU_QNX_FEATURE_CONTEXT_INIT | VIRTGPU_QNX_FEATURE_HOST_VISIBLE;
++   if ((info->features & required) != required ||
++       !(info->capset_mask & (1u << QNX_CAPSET_VENUS))) {
++      if (VN_DEBUG(INIT)) {
++         vn_log(gpu->instance,
++                "%s lacks features 0x%x or the Venus capset (mask 0x%x)",
++                path, required & ~info->features, info->capset_mask);
++      }
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   if (VN_DEBUG(INIT))
++      vn_log(gpu->instance, "using %s", path);
++   return VK_SUCCESS;
++}
++
++static VkResult
++qnx_init_capset(struct qnx_gpu *gpu)
++{
++   gpu->capset.id = QNX_CAPSET_VENUS;
++   gpu->capset.version = 0;
++
++   struct {
++      struct virtgpu_qnx_get_capset args;
++      struct virgl_renderer_capset_venus data;
++   } reply = {
++      .args = {
++         .id = gpu->capset.id,
++         .version = gpu->capset.version,
++         .size = sizeof(reply.data),
++      },
++   };
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_GET_CAPSET, &reply, sizeof(reply))) {
++      if (VN_DEBUG(INIT)) {
++         vn_log(gpu->instance, "failed to get venus v%d capset: %s",
++                gpu->capset.version, strerror(errno));
++      }
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   gpu->capset.data = reply.data;
++
++   const struct virgl_renderer_capset_venus *capset = &gpu->capset.data;
++   if (!capset->wire_format_version || !capset->supports_blob_id_0 ||
++       !capset->allow_vk_wait_syncs || !capset->supports_multiple_timelines) {
++      if (VN_DEBUG(INIT)) {
++         vn_log(gpu->instance,
++                "unsupported venus capset: wire format %u, blob id 0 %u, "
++                "wait syncs %u, multiple timelines %u",
++                capset->wire_format_version, capset->supports_blob_id_0,
++                capset->allow_vk_wait_syncs,
++                capset->supports_multiple_timelines);
++      }
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++qnx_init_context(struct qnx_gpu *gpu)
++{
++   struct virtgpu_qnx_context_init args = {
++      .capset_id = gpu->capset.id,
++      .num_rings = VIRTGPU_QNX_MAX_RINGS,
++   };
++   const char *name = util_get_process_name();
++   if (name) {
++      /* The name need not be terminated. */
++      memcpy(args.name, name, strnlen(name, sizeof(args.name)));
++   }
++
++   if (qnx_devctl(gpu, DCMD_VIRTGPU_CONTEXT_INIT, &args, sizeof(args))) {
++      if (VN_DEBUG(INIT)) {
++         vn_log(gpu->instance, "failed to initialize context: %s",
++                strerror(errno));
++      }
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++qnx_init(struct qnx_gpu *gpu)
++{
++   util_sparse_array_init(&gpu->shmem_array, sizeof(struct qnx_shmem), 1024);
++   util_sparse_array_init(&gpu->bo_array, sizeof(struct qnx_bo), 1024);
++   mtx_init(&gpu->import_mutex, mtx_plain);
++
++   VkResult result = qnx_init_device(gpu);
++   if (result == VK_SUCCESS)
++      result = qnx_init_capset(gpu);
++   if (result == VK_SUCCESS)
++      result = qnx_init_context(gpu);
++   if (result != VK_SUCCESS)
++      return result;
++
++   vn_renderer_shmem_cache_init(&gpu->shmem_cache, &gpu->base,
++                                qnx_shmem_destroy_now);
++
++   qnx_init_renderer_info(gpu);
++
++   gpu->base.ops.destroy = qnx_destroy;
++   gpu->base.ops.submit = qnx_submit;
++   gpu->base.ops.wait = qnx_wait;
++
++   gpu->base.shmem_ops.create = qnx_shmem_create;
++   gpu->base.shmem_ops.destroy = qnx_shmem_destroy;
++
++   gpu->base.bo_ops.create_from_device_memory =
++      qnx_bo_create_from_device_memory;
++   gpu->base.bo_ops.create_from_dma_buf = qnx_bo_create_from_dma_buf;
++   gpu->base.bo_ops.destroy = qnx_bo_destroy;
++   gpu->base.bo_ops.export_dma_buf = qnx_bo_export_dma_buf;
++   gpu->base.bo_ops.export_sync_file = qnx_bo_export_sync_file;
++   gpu->base.bo_ops.map = qnx_bo_map;
++   gpu->base.bo_ops.flush = qnx_bo_flush;
++   gpu->base.bo_ops.invalidate = qnx_bo_invalidate;
++
++   gpu->base.sync_ops.create = qnx_sync_create;
++   gpu->base.sync_ops.create_from_syncobj = qnx_sync_create_from_syncobj;
++   gpu->base.sync_ops.destroy = qnx_sync_destroy;
++   gpu->base.sync_ops.export_syncobj = qnx_sync_export_syncobj;
++   gpu->base.sync_ops.reset = qnx_sync_reset;
++   gpu->base.sync_ops.read = qnx_sync_read;
++   gpu->base.sync_ops.write = qnx_sync_write;
++
++   return VK_SUCCESS;
++}
++
++VkResult
++vn_renderer_create_qnx(struct vn_instance *instance,
++                       const VkAllocationCallbacks *alloc,
++                       struct vn_renderer **renderer)
++{
++   struct qnx_gpu *gpu = vk_zalloc(alloc, sizeof(*gpu), VN_DEFAULT_ALIGN,
++                                   VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!gpu)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   gpu->instance = instance;
++   gpu->fd = -1;
++
++   VkResult result = qnx_init(gpu);
++   if (result != VK_SUCCESS) {
++      qnx_destroy(&gpu->base, alloc);
++      return result;
++   }
++
++   *renderer = &gpu->base;
++
++   if (VN_DEBUG(INIT))
++      vn_log(gpu->instance, "qnx backend initialized");
++
++   return VK_SUCCESS;
++}

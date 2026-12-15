@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:57 -0500
+Subject: [PATCH] virtio-gpu: don't take a suspended command for a fenced one
+
+Unmapping a blob (RESOURCE_UNMAP_BLOB, RESOURCE_UNREF) can suspend the
+command until the blob's memory region is gone.  virtio_gpu_process_cmdq()
+told that from a command waiting for its fence by the fence flag, so a
+suspended command that has the flag went to the fence queue: the blob
+stayed mapped in the renderer, and the command completed with some later
+fence, or never.  Let commands say that they are suspended.
+
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 5faef72b7c..bfa114df69 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -86,6 +86,7 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->suspended = false;
+         cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index b390b4deb3..208be875d0 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1090,6 +1090,7 @@ static void virtio_gpu_rutabaga_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->suspended = false;
+         cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 372f422cda..8f21fc6f5b 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1151,6 +1151,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+     bool cmd_suspended = false;
+     int ret;
+ 
++    cmd->suspended = false;
+     VIRTIO_GPU_FILL_CMD(cmd->cmd_hdr);
+ 
+     virgl_renderer_force_ctx_0();
+@@ -1243,6 +1244,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+         break;
+     }
+ 
++    cmd->suspended = cmd_suspended;
+     if (cmd_suspended || cmd->finished) {
+         return;
+     }
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index dbcd1251a5..23639e7dd9 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -1320,7 +1320,9 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
+         vgc->process_cmd(g, cmd);
+ 
+         /* command suspended */
+-        if (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
++        if (cmd->suspended ||
++            (!cmd->finished &&
++             !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE))) {
+             trace_virtio_gpu_cmd_suspended(cmd->cmd_hdr.type);
+             break;
+         }
+@@ -1384,6 +1386,7 @@ static void virtio_gpu_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->suspended = false;
+         cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 0e1cfc3ad5..17853d62f7 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -224,6 +224,8 @@ struct virtio_gpu_ctrl_command {
+     struct virtio_gpu_ctrl_hdr cmd_hdr;
+     uint32_t error;
+     bool finished;
++    /* to be processed again, once its blob's memory region is gone */
++    bool suspended;
+     /*
+      * A fenced RESOURCE_FLUSH whose fence signals once the UI has drawn the
+      * frame, rather than when the renderer is done (see

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 16:23:47 -0500
+Subject: [PATCH] ui/input: send a button to the device whose motion it belongs
+ to
+
+Buttons went to the first input handler taking buttons, wherever their
+motion went: with a virtio-tablet and a virtio-multitouch both active, a
+pointer's clicks reached the touch screen (if it was activated last) or a
+touch's BTN_TOUCH the tablet.  Route INPUT_BUTTON_TOUCH to a handler that
+takes multi-touch events, and other buttons to one with relative or
+absolute axes, falling back to the first that takes buttons as before.
+
+diff --git a/ui/input.c b/ui/input.c
+index f40a988370..32a3852903 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -111,8 +111,13 @@ void qemu_input_handler_bind(QemuInputHandlerState *s,
+     s->con = con;
+ }
+ 
++/*
++ * The handler for the console (else any) that takes events of mask and,
++ * unless with is 0, one of with too.
++ */
+ static QemuInputHandlerState*
+-qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
++qemu_input_find_handler_with(uint32_t mask, uint32_t with,
++                             const QemuConsole *con)
+ {
+     QemuInputHandlerState *s;
+ 
+@@ -120,7 +125,7 @@ qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
+         if (s->con == NULL || s->con != con) {
+             continue;
+         }
+-        if (mask & s->handler->mask) {
++        if ((mask & s->handler->mask) && (!with || (with & s->handler->mask))) {
+             return s;
+         }
+     }
+@@ -129,13 +134,19 @@ qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
+         if (s->con != NULL) {
+             continue;
+         }
+-        if (mask & s->handler->mask) {
++        if ((mask & s->handler->mask) && (!with || (with & s->handler->mask))) {
+             return s;
+         }
+     }
+     return NULL;
+ }
+ 
++static QemuInputHandlerState*
++qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
++{
++    return qemu_input_find_handler_with(mask, 0, con);
++}
++
+ void qemu_input_handler_set_leds_mask(QemuInputHandlerState *s, uint32_t leds_mask)
+ {
+     assert(s->handler->mask & INPUT_EVENT_MASK_KEY);
+@@ -348,8 +359,23 @@ void qemu_input_event_send_impl(QemuConsole *src, QemuInputEvent *evt)
+ 
+     qemu_input_event_trace(src, evt);
+ 
+-    /* send event */
+-    s = qemu_input_find_handler(1 << evt->type, src);
++    /*
++     * A button goes with the motion it belongs to: a touch's to a touch
++     * screen, the others to a pointer, where a guest has both (they take
++     * buttons alike).
++     */
++    s = NULL;
++    if (evt->type == INPUT_EVENT_KIND_BTN) {
++        s = qemu_input_find_handler_with(
++            INPUT_EVENT_MASK_BTN,
++            evt->btn.button == INPUT_BUTTON_TOUCH
++                ? INPUT_EVENT_MASK_MTT
++                : INPUT_EVENT_MASK_REL | INPUT_EVENT_MASK_ABS,
++            src);
++    }
++    if (!s) {
++        s = qemu_input_find_handler(1 << evt->type, src);
++    }
+     if (!s) {
+         return;
+     }

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:46:51 -0500
+Subject: [PATCH] venus/qnx: repeat opens of the device after a signal
+
+A signal that the calling thread handles can end open() with EINTR, which
+failed the export of a dma-buf, or the creation of the renderer.
+
+diff --git a/src/virtio/vulkan/vn_renderer_qnx.c b/src/virtio/vulkan/vn_renderer_qnx.c
+index b583918127f..0ade8e54281 100644
+--- a/src/virtio/vulkan/vn_renderer_qnx.c
++++ b/src/virtio/vulkan/vn_renderer_qnx.c
+@@ -90,6 +90,17 @@ qnx_block_signals(sigset_t *saved)
+    pthread_sigmask(SIG_BLOCK, &all, saved);
+ }
+ 
++/* Opens the device, again if a signal interrupted it. */
++static int
++qnx_open(const char *path)
++{
++   int fd;
++   do {
++      fd = open(path, O_RDWR | O_CLOEXEC);
++   } while (fd < 0 && errno == EINTR);
++   return fd;
++}
++
+ static int
+ qnx_devctl_fd(int fd, int dcmd, void *data, size_t size)
+ {
+@@ -358,7 +369,7 @@ qnx_bo_export_dma_buf(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+    if (!bind.token)
+       return -1;
+ 
+-   const int fd = open(gpu->path, O_RDWR | O_CLOEXEC);
++   const int fd = qnx_open(gpu->path);
+    if (fd < 0)
+       return -1;
+    const int err = qnx_devctl_fd(fd, DCMD_VIRTGPU_BIND, &bind, sizeof(bind));
+@@ -763,7 +774,7 @@ qnx_init_device(struct qnx_gpu *gpu)
+       path = VIRTGPU_QNX_PATH;
+    gpu->path = path;
+ 
+-   gpu->fd = open(path, O_RDWR | O_CLOEXEC);
++   gpu->fd = qnx_open(path);
+    if (gpu->fd < 0) {
+       if (VN_DEBUG(INIT))
+          vn_log(gpu->instance, "failed to open %s: %s", path,

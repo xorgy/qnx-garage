@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:32:27 -0500
+Subject: [PATCH] virtio-input: hold events until the guest has buffers for
+ them
+
+A report the guest had no buffers for was dropped whole.  A guest that
+takes a while to give its buffers back after a burst (a quick series of
+key presses, or a pointer's motion while it is busy) lost key presses
+and releases that way, and with them its idea of which keys are down.
+
+Keep such reports, in order, until the guest gives buffers for them.
+Should it fall behind by more than 4096 events, drop those waiting and
+tell it with SYN_DROPPED, as evdev does for a reader that falls behind,
+so that it can resynchronize.  The report being assembled no longer
+needs a virtqueue element per event.
+
+diff --git a/hw/input/virtio-input.c b/hw/input/virtio-input.c
+index 6494cfbbe8..e026b3b62e 100644
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -20,11 +20,43 @@
+ 
+ /* ----------------------------------------------------------------- */
+ 
+-void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
++/*
++ * Events wait, in order, until the guest gives buffers for them.  Beyond
++ * this many, those waiting are dropped and the guest is told so with
++ * SYN_DROPPED, as evdev tells a reader that falls behind.
++ */
++#define VIRTIO_INPUT_PENDING_MAX 4096
++
++/* Passes as many of the waiting events to the guest as it has buffers for. */
++static void virtio_input_flush(VirtIOInput *vinput)
+ {
+     VirtQueueElement *elem;
+-    int i, len;
++    unsigned sent = 0;
++    int len;
++
++    while (sent < vinput->pending->len) {
++        virtio_input_event *event =
++            &g_array_index(vinput->pending, virtio_input_event, sent);
++
++        elem = virtqueue_pop(vinput->evt, sizeof(VirtQueueElement));
++        if (!elem) {
++            trace_virtio_input_queue_full();
++            break;
++        }
++        len = iov_from_buf(elem->in_sg, elem->in_num, 0, event,
++                           sizeof(*event));
++        virtqueue_push(vinput->evt, elem, len);
++        g_free(elem);
++        sent++;
++    }
++    if (sent) {
++        g_array_remove_range(vinput->pending, 0, sent);
++        virtio_notify(VIRTIO_DEVICE(vinput), vinput->evt);
++    }
++}
+ 
++void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
++{
+     if (!vinput->active) {
+         return;
+     }
+@@ -35,7 +67,7 @@ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+         vinput->queue = g_realloc(vinput->queue, vinput->qsize *
+                                   sizeof(vinput->queue[0]));
+     }
+-    vinput->queue[vinput->qindex++].event = *event;
++    vinput->queue[vinput->qindex++] = *event;
+ 
+     /* ... until we see a report sync ... */
+     if (event->type != cpu_to_le16(EV_SYN) ||
+@@ -43,35 +75,30 @@ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+         return;
+     }
+ 
+-    /* ... then check available space ... */
+-    for (i = 0; i < vinput->qindex; i++) {
+-        elem = virtqueue_pop(vinput->evt, sizeof(VirtQueueElement));
+-        if (!elem) {
+-            while (--i >= 0) {
+-                virtqueue_unpop(vinput->evt, vinput->queue[i].elem, 0);
+-            }
+-            vinput->qindex = 0;
+-            trace_virtio_input_queue_full();
+-            return;
+-        }
+-        vinput->queue[i].elem = elem;
++    /*
++     * ... then pass the whole report on, after those still waiting for
++     * buffers from the guest.
++     */
++    if (vinput->pending->len + vinput->qindex + 1 > VIRTIO_INPUT_PENDING_MAX) {
++        virtio_input_event dropped = {
++            .type = cpu_to_le16(EV_SYN),
++            .code = cpu_to_le16(SYN_DROPPED),
++        };
++
++        g_array_set_size(vinput->pending, 0);
++        g_array_append_val(vinput->pending, dropped);
+     }
+-
+-    /* ... and finally pass them to the guest */
+-    for (i = 0; i < vinput->qindex; i++) {
+-        elem = vinput->queue[i].elem;
+-        len = iov_from_buf(elem->in_sg, elem->in_num,
+-                           0, &vinput->queue[i].event, sizeof(virtio_input_event));
+-        virtqueue_push(vinput->evt, elem, len);
+-        g_free(elem);
++    for (uint32_t i = 0; i < vinput->qindex; i++) {
++        g_array_append_val(vinput->pending, vinput->queue[i]);
+     }
+-    virtio_notify(VIRTIO_DEVICE(vinput), vinput->evt);
+     vinput->qindex = 0;
++    virtio_input_flush(vinput);
+ }
+ 
+ static void virtio_input_handle_evt(VirtIODevice *vdev, VirtQueue *vq)
+ {
+-    /* nothing */
++    /* new buffers, for the events waiting */
++    virtio_input_flush(VIRTIO_INPUT(vdev));
+ }
+ 
+ static void virtio_input_handle_sts(VirtIODevice *vdev, VirtQueue *vq)
+@@ -216,6 +243,8 @@ static void virtio_input_reset(VirtIODevice *vdev)
+             vic->change_active(vinput);
+         }
+     }
++    vinput->qindex = 0;
++    g_array_set_size(vinput->pending, 0);
+ }
+ 
+ static int virtio_input_post_load(void *opaque, int version_id)
+@@ -258,6 +287,7 @@ static void virtio_input_device_realize(DeviceState *dev, Error **errp)
+     vinput->cfg_size += 8;
+     assert(vinput->cfg_size <= sizeof(virtio_input_config));
+ 
++    vinput->pending = g_array_new(false, false, sizeof(virtio_input_event));
+     virtio_init(vdev, VIRTIO_ID_INPUT, vinput->cfg_size);
+     vinput->evt = virtio_add_queue(vdev, 64, virtio_input_handle_evt);
+     vinput->sts = virtio_add_queue(vdev, 64, virtio_input_handle_sts);
+@@ -274,6 +304,9 @@ static void virtio_input_finalize(Object *obj)
+     }
+ 
+     g_free(vinput->queue);
++    if (vinput->pending) {
++        g_array_free(vinput->pending, true);
++    }
+ }
+ 
+ static void virtio_input_device_unrealize(DeviceState *dev)
+diff --git a/include/hw/virtio/virtio-input.h b/include/hw/virtio/virtio-input.h
+index 1ad447dc40..bb2ac574b6 100644
+--- a/include/hw/virtio/virtio-input.h
++++ b/include/hw/virtio/virtio-input.h
+@@ -63,11 +63,9 @@ struct VirtIOInput {
+     VirtQueue                         *evt, *sts;
+     char                              *serial;
+ 
+-    struct {
+-        virtio_input_event event;
+-        VirtQueueElement *elem;
+-    }                                 *queue;
++    virtio_input_event                *queue;    /* the report so far */
+     uint32_t                          qindex, qsize;
++    GArray                            *pending;  /* virtio_input_event */
+ 
+     bool                              active;
+ };

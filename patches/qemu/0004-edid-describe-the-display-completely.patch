@@ -1,0 +1,704 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 12:10:18 -0500
+Subject: [PATCH] edid: describe the display completely
+
+What the guest learns about its display comes from this EDID, so make it
+tell everything the host knows, and conform:
+
+- the physical size of the area the guest occupies on the host monitor
+  (GTK now reports it, so that the guest sees the monitor's density,
+  scaled by how large the window shows guest pixels), and the monitor's
+  subpixel layout when guest pixels are device pixels, in a VESA Display
+  Device Data Block;
+- variable refresh rate displays (virtio-gpu's new refresh_min
+  property): continuous frequency, with range limits that are the VRR
+  range; fixed rate displays get range limits that include the
+  preferred mode;
+- a Video Capability Data Block (CTA-861 requires one) and a Video
+  Format Preference Data Block; IT formats are underscanned;
+- for pixel clocks too high for a detailed timing descriptor, a base
+  block DTD of the preferred resolution at the highest rate that fits,
+  besides the DisplayID timing, and the DisplayID Display Parameters
+  block it requires;
+- no dummy descriptors in the CTA block, whose descriptors are DTDs.
+
+With these, edid-decode -c finds no failures or warnings for common
+modes; qemu-edid takes -r, -m and -p to generate them.
+
+diff --git a/docs/system/devices/virtio/virtio-gpu.rst b/docs/system/devices/virtio/virtio-gpu.rst
+index b38f5848a1..e2c5c73efb 100644
+--- a/docs/system/devices/virtio/virtio-gpu.rst
++++ b/docs/system/devices/virtio/virtio-gpu.rst
+@@ -247,3 +247,7 @@ following properties:
+    aligned.  Host pages can be larger than the guest's (16 KiB on Apple
+    silicon, 64 KiB on some Arm servers), and the guest cannot know their
+    size otherwise.
++ * ``refresh_min`` (default ``0``): the lowest refresh rate of the
++   outputs, in mHz, if they refresh variably between it and their
++   refresh rate.  Their EDIDs then describe variable refresh rate
++   displays, with that range.
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index 2cb819675e..d5e4c3ac5c 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -82,12 +82,84 @@ static void edid_ext_dta(uint8_t *dta)
+     dta[0] = 0x02;
+     dta[1] = 0x03;
+     dta[2] = 0x05;
+-    dta[3] = 0x00;
++    dta[3] = 0x80; /* IT formats are underscanned */
+ 
+     /* video data block */
+     dta[4] = 0x40;
+ }
+ 
++/*
++ * VESA Display Device Data Block (VESA DDDB standard, version 1), as a
++ * CTA-861 extended data block: what an EDID can say about the panel
++ * itself, its subpixel layout and dot pitch in particular.  Must be added
++ * after the video data block is complete, before any descriptor moves
++ * into the extension.
++ */
++static void edid_ext_dta_dddb(uint8_t *dta, uint32_t xres, uint32_t yres,
++                              uint32_t width_mm, uint32_t height_mm,
++                              uint32_t refresh_rate, uint8_t subpixel)
++{
++    uint8_t *b = dta + dta[2];
++    uint32_t long_axis = MAX(xres, yres), short_axis = MIN(xres, yres);
++
++    if (dta[2] + 32 > 127) {
++        return;
++    }
++    memset(b, 0, 32);
++    b[0] = 0xe0 | 31;  /* use extended tag, 31 bytes */
++    b[1] = 0x02;       /* VESA Display Device Data Block */
++
++    b[2] = 0x94;       /* DisplayPort, 4 lanes */
++    b[3] = 0x14;       /* version 1.4 */
++    stw_le_p(b + 7, MIN(xres, 0xffff));  /* native pixel format */
++    stw_le_p(b + 9, MIN(yres, 0xffff));
++    /* aspect ratio: long axis / short axis - 1, in hundredths */
++    b[11] = short_axis ? MIN((long_axis * 100 + short_axis / 2) / short_axis
++                             - 100, 255) : 0;
++    /* landscape or portrait; no rotation, zero pixel upper left */
++    b[12] = (xres >= yres ? 0x00 : 0x40);
++    b[13] = subpixel;
++    /* dot pitch, in hundredths of a millimeter */
++    if (xres && yres) {
++        b[14] = MAX(MIN((width_mm * 100 + xres / 2) / xres, 255), 1);
++        b[15] = MAX(MIN((height_mm * 100 + yres / 2) / yres, 255), 1);
++    }
++    b[20] = MIN((refresh_rate + 500) / 1000, 255);  /* native rate */
++    b[21] = 0x77;      /* 8 bits per component, interface and display */
++
++    dta[2] += 32;
++}
++
++/*
++ * Video Capability Data Block: RGB quantization range is selectable, and
++ * nothing is overscanned; and Video Format Preference Data Block: the
++ * first detailed timing is the preferred format.  Must be added after the
++ * video data block is complete.
++ */
++static void edid_ext_dta_capabilities(uint8_t *dta, bool has_dtd)
++{
++    uint8_t *b = dta + dta[2];
++
++    if (dta[2] + 3 + (has_dtd ? 3 : 0) > 127) {
++        return;
++    }
++    b[0] = 0xe0 | 2;   /* extended tag, 2 bytes */
++    b[1] = 0x00;       /* Video Capability Data Block */
++    b[2] = 0x40 |      /* QS: RGB quantization range selectable */
++           0x08 |      /* S_IT: always underscanned */
++           0x02;       /* S_CE: always underscanned */
++                       /* S_PT: 0, as for S_IT and S_CE */
++    dta[2] += 3;
++
++    if (has_dtd) {
++        b += 3;
++        b[0] = 0xe0 | 2;   /* extended tag, 2 bytes */
++        b[1] = 0x0d;       /* Video Format Preference Data Block */
++        b[2] = 129;        /* the first detailed timing */
++        dta[2] += 3;
++    }
++}
++
+ static void edid_ext_dta_mode(uint8_t *dta, uint8_t nr)
+ {
+     dta[dta[2]] = nr;
+@@ -220,20 +292,59 @@ static void edid_desc_text(uint8_t *desc, uint8_t type,
+     desc[5 + len] = '\n';
+ }
+ 
+-static void edid_desc_ranges(uint8_t *desc)
++/*
++ * Display range limits.  For a fixed rate, wide ones that include the
++ * preferred mode; for a variable refresh rate display (continuous
++ * frequency), exactly its range, which is what sources use to drive VRR.
++ */
++static void edid_desc_ranges(uint8_t *desc, const Timings *timings,
++                             uint32_t xres, uint32_t yres,
++                             uint32_t refresh_rate, uint32_t refresh_min)
+ {
+-    edid_desc_type(desc, 0xfd);
++    uint32_t vmin, vmax, hmin, hmax, clock_mhz;
++    uint64_t vtotal = yres + timings->yblank;
+ 
+-    /* vertical (50 -> 125 Hz) */
+-    desc[5] =  50;
+-    desc[6] = 125;
++    edid_desc_type(desc, 0xfd);
+ 
+-    /* horizontal (30 -> 160 kHz) */
+-    desc[7] =  30;
+-    desc[8] = 160;
++    if (refresh_min) {
++        vmin = refresh_min / 1000;
++        vmax = (refresh_rate + 999) / 1000;
++    } else {
++        vmin = MIN(50, refresh_rate / 1000);
++        vmax = MAX(125, (refresh_rate + 999) / 1000);
++    }
++    vmin = MAX(vmin, 1);
++
++    /* line rates over the vertical range, in kHz */
++    hmin = MIN(30, vmin * vtotal / 1000);
++    hmax = MAX(160, (vmax * vtotal + 999) / 1000);
++    /* the clock of the preferred mode is in units of 10 kHz */
++    clock_mhz = MAX(2550, (timings->clock + 99) / 100);
++
++    /* rates of 256 and more use the offset flags */
++    if (vmin > 255) {
++        desc[4] |= 0x03;
++        vmin -= 255;
++        vmax -= 255;
++    } else if (vmax > 255) {
++        desc[4] |= 0x02;
++        vmax -= 255;
++    }
++    if (hmin > 255) {
++        desc[4] |= 0x0c;
++        hmin -= 255;
++        hmax -= 255;
++    } else if (hmax > 255) {
++        desc[4] |= 0x08;
++        hmax -= 255;
++    }
++    desc[5] = MIN(vmin, 255);
++    desc[6] = MIN(vmax, 255);
++    desc[7] = MIN(hmin, 255);
++    desc[8] = MIN(hmax, 255);
+ 
+-    /* max dot clock (2550 MHz) */
+-    desc[9] = 2550 / 10;
++    /* max dot clock, in units of 10 MHz */
++    desc[9] = MIN((clock_mhz + 9) / 10, 255);
+ 
+     /* no extended timing information */
+     desc[10] = 0x01;
+@@ -350,30 +461,50 @@ static void qemu_displayid_generate(uint8_t *did, const Timings *timings,
+                                     uint32_t xres, uint32_t yres,
+                                     uint32_t xmm, uint32_t ymm)
+ {
++    uint8_t *b;
++
+     did[0] = 0x70; /* display id extension */
+     did[1] = 0x13; /* version 1.3 */
+-    did[2] = 23;   /* length */
++    did[2] = 15 + 23; /* length */
+     did[3] = 0x03; /* product type (0x03 == standalone display device) */
+ 
+-    did[5] = 0x03; /* Detailed Timings Data Block */
+-    did[6] = 0x00; /* revision */
+-    did[7] = 0x14; /* block length */
+-
+-    did[8]  = timings->clock  & 0xff;
+-    did[9]  = (timings->clock & 0xff00) >> 8;
+-    did[10] = (timings->clock & 0xff0000) >> 16;
+-
+-    did[11] = 0x88; /* leave aspect ratio undefined */
+-
+-    stw_le_p(did + 12, 0xffff & (xres - 1));
+-    stw_le_p(did + 14, 0xffff & (timings->xblank - 1));
+-    stw_le_p(did + 16, 0xffff & (timings->xfront - 1));
+-    stw_le_p(did + 18, 0xffff & (timings->xsync - 1));
+-
+-    stw_le_p(did + 20, 0xffff & (yres - 1));
+-    stw_le_p(did + 22, 0xffff & (timings->yblank - 1));
+-    stw_le_p(did + 24, 0xffff & (timings->yfront - 1));
+-    stw_le_p(did + 26, 0xffff & (timings->ysync - 1));
++    /* Display Parameters Data Block */
++    b = did + 5;
++    b[0] = 0x01;   /* tag */
++    b[1] = 0x00;   /* revision */
++    b[2] = 12;     /* block length */
++    stw_le_p(b + 3, MIN(xmm * 10, 0xffff)); /* image size, 0.1 mm units */
++    stw_le_p(b + 5, MIN(ymm * 10, 0xffff));
++    stw_le_p(b + 7, MIN(xres, 0xffff));     /* native pixel format */
++    stw_le_p(b + 9, MIN(yres, 0xffff));
++    b[11] = 0x00;  /* features */
++    b[12] = 220 - 100; /* gamma 2.2 */
++    /* aspect ratio: long axis / short axis - 1, in hundredths */
++    b[13] = MIN((MAX(xres, yres) * 100 + MIN(xres, yres) / 2) /
++                MAX(MIN(xres, yres), 1) - 100, 255);
++    b[14] = 0x77;  /* 8 bits per component, overall and native */
++
++    /* Detailed Timings Data Block */
++    b = did + 5 + 15;
++    b[0] = 0x03;   /* tag */
++    b[1] = 0x00;   /* revision */
++    b[2] = 0x14;   /* block length */
++
++    b[3] = timings->clock  & 0xff;
++    b[4] = (timings->clock & 0xff00) >> 8;
++    b[5] = (timings->clock & 0xff0000) >> 16;
++
++    b[6] = 0x88;   /* preferred; leave aspect ratio undefined */
++
++    stw_le_p(b + 7, 0xffff & (xres - 1));
++    stw_le_p(b + 9, 0xffff & (timings->xblank - 1));
++    stw_le_p(b + 11, 0xffff & (timings->xfront - 1));
++    stw_le_p(b + 13, 0xffff & (timings->xsync - 1));
++
++    stw_le_p(b + 15, 0xffff & (yres - 1));
++    stw_le_p(b + 17, 0xffff & (timings->yblank - 1));
++    stw_le_p(b + 19, 0xffff & (timings->yfront - 1));
++    stw_le_p(b + 21, 0xffff & (timings->ysync - 1));
+ 
+     edid_checksum(did + 1, did[2] + 4);
+ }
+@@ -388,8 +519,12 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     uint8_t *did = NULL;
+     uint32_t width_mm, height_mm;
+     uint32_t refresh_rate = info->refresh_rate ? info->refresh_rate : 75000;
++    uint32_t refresh_min =
++        info->refresh_min < refresh_rate ? info->refresh_min : 0;
+     uint32_t dpi = 100; /* if no width_mm/height_mm */
+     uint32_t large_screen = 0;
++    Timings dtd_timings;
++    bool has_dtd;
+ 
+     /* =============== set defaults  =============== */
+ 
+@@ -419,6 +554,23 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         large_screen = 1;
+     }
+ 
++    /*
++     * The detailed timing descriptors of the base block hold 12-bit sizes
++     * and 16-bit clocks (in 10 kHz units).  If only the clock is too high,
++     * the base block still gets the preferred resolution, at the highest
++     * refresh rate that fits; the DisplayID extension has the real mode.
++     */
++    dtd_timings = timings;
++    if (info->prefx < 4096 && info->prefy < 4096 && timings.clock >= 65536) {
++        uint64_t total = (uint64_t)(info->prefx + timings.xblank) *
++                         (info->prefy + timings.yblank);
++        generate_timings(&dtd_timings, 65535ULL * 10000000 / total,
++                         info->prefx, info->prefy);
++        has_dtd = true;
++    } else {
++        has_dtd = !large_screen;
++    }
++
+     /* =============== extensions  =============== */
+ 
+     if (size >= 256) {
+@@ -476,8 +628,14 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     /* display gamma: 2.2 */
+     edid[23] = 220 - 100;
+ 
+-    /* supported features bitmap: std sRGB, preferred timing */
++    /*
++     * supported features bitmap: std sRGB, preferred timing, and for a
++     * variable refresh rate display, continuous frequency
++     */
+     edid[24] = 0x06;
++    if (refresh_min) {
++        edid[24] |= 0x01;
++    }
+ 
+ 
+     /* =============== chromaticity coordinates =============== */
+@@ -497,9 +655,8 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+ 
+     /* =============== descriptor blocks =============== */
+ 
+-    if (!large_screen) {
+-        /* The DTD section has only 12 bits to store the resolution */
+-        edid_desc_timing(desc, &timings, info->prefx, info->prefy,
++    if (has_dtd) {
++        edid_desc_timing(desc, &dtd_timings, info->prefx, info->prefy,
+                          width_mm, height_mm);
+         desc = edid_desc_next(edid, dta, desc);
+     }
+@@ -508,12 +665,18 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     edid_desc_xtra3_std(xtra3);
+     desc = edid_desc_next(edid, dta, desc);
+     edid_fill_modes(edid, xtra3, dta, info->maxx, info->maxy);
++    if (dta) {
++        edid_ext_dta_capabilities(dta, has_dtd);
++        edid_ext_dta_dddb(dta, info->prefx, info->prefy, width_mm, height_mm,
++                          refresh_rate, info->subpixel);
++    }
+     /*
+-     * dta video data block is finished at thus point,
++     * dta data blocks are finished at this point,
+      * so dta descriptor offsets don't move any more.
+      */
+ 
+-    edid_desc_ranges(desc);
++    edid_desc_ranges(desc, &timings, info->prefx, info->prefy,
++                     refresh_rate, refresh_min);
+     desc = edid_desc_next(edid, dta, desc);
+ 
+     if (desc && info->name) {
+@@ -521,12 +684,22 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
+-    if (desc && info->serial) {
++    /*
++     * A serial number string, if there is room in the base block (the CTA
++     * extension's descriptors are for detailed timings only); it replaces
++     * the numeric serial number.
++     */
++    if (desc && desc < edid + 128 && info->serial) {
+         edid_desc_text(desc, 0xff, info->serial);
++        stl_le_p(edid + 12, 0);
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
+-    while (desc) {
++    /*
++     * Fill the base block's remaining descriptors; the CTA extension's are
++     * for detailed timings only, and unused ones are padding.
++     */
++    while (desc && desc < edid + 128) {
+         edid_desc_dummy(desc);
+         desc = edid_desc_next(edid, dta, desc);
+     }
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 0ba4e3930e..0f738d0240 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -53,6 +53,19 @@ virtio_gpu_base_fill_display_info(VirtIOGPUBase *g,
+     }
+ }
+ 
++static uint8_t virtio_gpu_edid_subpixel(QemuUISubpixel subpixel)
++{
++    /* The DDDB has no codes for BGR orders. */
++    switch (subpixel) {
++    case QEMU_UI_SUBPIXEL_HORIZONTAL_RGB:
++        return QEMU_EDID_SUBPIXEL_RGB_VERTICAL_STRIPES;
++    case QEMU_UI_SUBPIXEL_VERTICAL_RGB:
++        return QEMU_EDID_SUBPIXEL_RGB_HORIZONTAL_STRIPES;
++    default:
++        return QEMU_EDID_SUBPIXEL_UNKNOWN;
++    }
++}
++
+ void
+ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+                               struct virtio_gpu_resp_edid *edid)
+@@ -65,6 +78,8 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .prefx = g->req_state[scanout].width,
+         .prefy = g->req_state[scanout].height,
+         .refresh_rate = g->req_state[scanout].refresh_rate,
++        .refresh_min = g->conf.refresh_min,
++        .subpixel = virtio_gpu_edid_subpixel(g->req_state[scanout].subpixel),
+     };
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+@@ -113,6 +128,7 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+     g->req_state[idx].height = info->height;
+     g->req_state[idx].width_mm = info->width_mm;
+     g->req_state[idx].height_mm = info->height_mm;
++    g->req_state[idx].subpixel = info->subpixel;
+ 
+     if (info->width && info->height) {
+         g->enabled_output_bitmask |= (1 << idx);
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index 91c0a428af..ab561ba8f4 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -3,6 +3,16 @@
+ 
+ #define EDID_NAME_MAX_LENGTH 12
+ 
++/*
++ * Subpixel layouts, as the VESA Display Device Data Block (DDDB) encodes
++ * them.  It has no codes for BGR orders.
++ */
++enum {
++    QEMU_EDID_SUBPIXEL_UNKNOWN = 0x00,
++    QEMU_EDID_SUBPIXEL_RGB_VERTICAL_STRIPES = 0x01,   /* R, G, B across */
++    QEMU_EDID_SUBPIXEL_RGB_HORIZONTAL_STRIPES = 0x02, /* R, G, B down */
++};
++
+ typedef struct qemu_edid_info {
+     const char *vendor; /* http://www.uefi.org/pnp_id_list */
+     const char *name;
+@@ -13,7 +23,14 @@ typedef struct qemu_edid_info {
+     uint32_t    prefy;
+     uint32_t    maxx;
+     uint32_t    maxy;
+-    uint32_t    refresh_rate;
++    uint32_t    refresh_rate; /* [mHz] */
++    /*
++     * The lowest refresh rate of a variable refresh rate display, which
++     * then refreshes at any rate between this and refresh_rate [mHz].  Zero
++     * for a fixed rate.
++     */
++    uint32_t    refresh_min;
++    uint8_t     subpixel; /* QEMU_EDID_SUBPIXEL_* */
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+@@ -29,6 +46,7 @@ uint32_t qemu_edid_dpi_to_mm(uint32_t dpi, uint32_t res);
+     DEFINE_PROP_UINT32("yres", _state, _edid_info.prefy, 0),               \
+     DEFINE_PROP_UINT32("xmax", _state, _edid_info.maxx, 0),                \
+     DEFINE_PROP_UINT32("ymax", _state, _edid_info.maxy, 0),                \
+-    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0)
++    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0), \
++    DEFINE_PROP_UINT32("refresh_min", _state, _edid_info.refresh_min, 0)
+ 
+ #endif /* EDID_H */
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index d0854c7b37..bc28c982d7 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -98,6 +98,7 @@ struct virtio_gpu_requested_state {
+     uint16_t width_mm, height_mm;
+     uint32_t width, height;
+     uint32_t refresh_rate;
++    QemuUISubpixel subpixel;
+     int x, y;
+ };
+ 
+@@ -145,6 +146,11 @@ struct virtio_gpu_base_conf {
+     uint32_t flags;
+     uint32_t xres;
+     uint32_t yres;
++    /*
++     * The lowest refresh rate of the outputs, if they are variable refresh
++     * rate displays [mHz]; 0 for a fixed rate.
++     */
++    uint32_t refresh_min;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
+ };
+@@ -196,7 +202,8 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("refresh_min", _state, _conf.refresh_min, 0)
+ 
+ struct VirtIOGPU {
+     VirtIOGPUBase parent_obj;
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 377b28f6c0..00c20af634 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -105,10 +105,21 @@ typedef struct ScanoutTexture {
+     void *d3d_tex2d;
+ } ScanoutTexture;
+ 
++/* Subpixel layout of the host display under the guest's pixels */
++typedef enum QemuUISubpixel {
++    QEMU_UI_SUBPIXEL_UNKNOWN = 0,
++    QEMU_UI_SUBPIXEL_HORIZONTAL_RGB,
++    QEMU_UI_SUBPIXEL_HORIZONTAL_BGR,
++    QEMU_UI_SUBPIXEL_VERTICAL_RGB,
++    QEMU_UI_SUBPIXEL_VERTICAL_BGR,
++    QEMU_UI_SUBPIXEL_NONE,
++} QemuUISubpixel;
++
+ typedef struct QemuUIInfo {
+     /* physical dimension */
+     uint16_t width_mm;
+     uint16_t height_mm;
++    QemuUISubpixel subpixel;
+     /* geometry */
+     int       xoff;
+     int       yoff;
+diff --git a/qemu-edid.c b/qemu-edid.c
+index 92e1a660a7..15dfbd4208 100644
+--- a/qemu-edid.c
++++ b/qemu-edid.c
+@@ -35,6 +35,11 @@ static void usage(FILE *out)
+             "    -y <prefy>     set preferred height\n"
+             "    -X <maxx>      set maximum width\n"
+             "    -Y <maxy>      set maximum height\n"
++            "    -r <rate>      set refresh rate [mHz]\n"
++            "    -m <rate>      set minimum refresh rate of a variable\n"
++            "                   refresh rate display [mHz]\n"
++            "    -p <layout>    set subpixel layout (0: unknown,\n"
++            "                   1: RGB vertical stripes, 2: RGB horizontal)\n"
+             "\n");
+ }
+ 
+@@ -47,7 +52,7 @@ int main(int argc, char *argv[])
+     int rc;
+ 
+     for (;;) {
+-        rc = getopt(argc, argv, "ho:x:y:X:Y:d:v:n:s:");
++        rc = getopt(argc, argv, "ho:x:y:X:Y:d:v:n:s:r:m:p:");
+         if (rc == -1) {
+             break;
+         }
+@@ -97,6 +102,27 @@ int main(int argc, char *argv[])
+                 exit(1);
+             }
+             break;
++        case 'r':
++            if (qemu_strtoui(optarg, NULL, 10, &info.refresh_rate) < 0) {
++                fprintf(stderr, "not a number: %s\n", optarg);
++                exit(1);
++            }
++            break;
++        case 'm':
++            if (qemu_strtoui(optarg, NULL, 10, &info.refresh_min) < 0) {
++                fprintf(stderr, "not a number: %s\n", optarg);
++                exit(1);
++            }
++            break;
++        case 'p': {
++            unsigned int layout;
++            if (qemu_strtoui(optarg, NULL, 10, &layout) < 0 || layout > 2) {
++                fprintf(stderr, "not a subpixel layout: %s\n", optarg);
++                exit(1);
++            }
++            info.subpixel = layout;
++            break;
++        }
+         case 'v':
+             info.vendor = optarg;
+             break;
+diff --git a/ui/gtk.c b/ui/gtk.c
+index 8a98c2a4dc..d46a0072d3 100644
+--- a/ui/gtk.c
++++ b/ui/gtk.c
+@@ -743,6 +743,100 @@ static gboolean gd_window_close(GtkWidget *widget, GdkEvent *event,
+     return TRUE;
+ }
+ 
++/*
++ * Tell the guest what its output really is on the host: the physical size
++ * of the info->width x info->height area it occupies on the monitor the
++ * window is on (so that the guest sees the monitor's real density, scaled
++ * by how large the window shows its pixels), and the monitor's subpixel
++ * layout when guest pixels are device pixels.
++ */
++static void gd_set_ui_physical_info(VirtualConsole *vc, QemuUIInfo *info)
++{
++    info->width_mm = 0;
++    info->height_mm = 0;
++    info->subpixel = QEMU_UI_SUBPIXEL_UNKNOWN;
++
++#ifdef GDK_VERSION_3_22
++    GtkWidget *widget = vc->window ? vc->window : vc->s->window;
++    GdkWindow *win = widget ? gtk_widget_get_window(widget) : NULL;
++    GdkMonitor *monitor;
++    GdkRectangle geometry;
++    int width_mm, height_mm, mscale, gs;
++    double fx, fy;
++    bool swapped;
++
++    if (!win || !info->width || !info->height) {
++        return;
++    }
++    monitor = gdk_display_get_monitor_at_window(gtk_widget_get_display(widget),
++                                                win);
++    if (!monitor) {
++        return;
++    }
++    gdk_monitor_get_geometry(monitor, &geometry);
++    width_mm = gdk_monitor_get_width_mm(monitor);
++    height_mm = gdk_monitor_get_height_mm(monitor);
++    mscale = gdk_monitor_get_scale_factor(monitor);
++    gs = gdk_window_get_scale_factor(win);
++    if (geometry.width <= 0 || geometry.height <= 0 || mscale <= 0) {
++        return;
++    }
++
++    /*
++     * The physical size may be that of the panel in its native orientation
++     * while the geometry is that of the rotated output.
++     */
++    swapped = width_mm > 0 && height_mm > 0 &&
++              (width_mm > height_mm) != (geometry.width > geometry.height);
++    if (swapped) {
++        int t = width_mm;
++        width_mm = height_mm;
++        height_mm = t;
++    }
++
++    /* device pixels per guest pixel */
++    fx = gs;
++    fy = gs;
++    if (!vc->s->free_scale && !vc->s->full_screen) {
++        fx *= vc->gfx.scale_x;
++        fy *= vc->gfx.scale_y;
++    }
++
++    if (width_mm > 0 && height_mm > 0) {
++        info->width_mm = MIN(info->width * fx * width_mm /
++                             ((double)geometry.width * mscale) + 0.5, 0xffff);
++        info->height_mm = MIN(info->height * fy * height_mm /
++                              ((double)geometry.height * mscale) + 0.5, 0xffff);
++    }
++
++    /*
++     * Subpixels only line up with guest pixels one to one; on a rotated
++     * output, the direction of the rotation is unknown.
++     */
++    if (fx == 1.0 && fy == 1.0 && !swapped) {
++        switch (gdk_monitor_get_subpixel_layout(monitor)) {
++        case GDK_SUBPIXEL_LAYOUT_NONE:
++            info->subpixel = QEMU_UI_SUBPIXEL_NONE;
++            break;
++        case GDK_SUBPIXEL_LAYOUT_HORIZONTAL_RGB:
++            info->subpixel = QEMU_UI_SUBPIXEL_HORIZONTAL_RGB;
++            break;
++        case GDK_SUBPIXEL_LAYOUT_HORIZONTAL_BGR:
++            info->subpixel = QEMU_UI_SUBPIXEL_HORIZONTAL_BGR;
++            break;
++        case GDK_SUBPIXEL_LAYOUT_VERTICAL_RGB:
++            info->subpixel = QEMU_UI_SUBPIXEL_VERTICAL_RGB;
++            break;
++        case GDK_SUBPIXEL_LAYOUT_VERTICAL_BGR:
++            info->subpixel = QEMU_UI_SUBPIXEL_VERTICAL_BGR;
++            break;
++        default:
++            break;
++        }
++    }
++#endif
++}
++
+ static void gd_set_ui_refresh_rate(VirtualConsole *vc, int refresh_rate)
+ {
+     QemuUIInfo info;
+@@ -753,6 +847,8 @@ static void gd_set_ui_refresh_rate(VirtualConsole *vc, int refresh_rate)
+ 
+     info = *qemu_console_get_ui_info(vc->gfx.dcl.con);
+     info.refresh_rate = refresh_rate;
++    /* the window may have moved to another monitor */
++    gd_set_ui_physical_info(vc, &info);
+     qemu_console_set_ui_info(vc->gfx.dcl.con, &info, true);
+ }
+ 
+@@ -767,6 +863,7 @@ static void gd_set_ui_size(VirtualConsole *vc, gint width, gint height)
+     info = *qemu_console_get_ui_info(vc->gfx.dcl.con);
+     info.width = width;
+     info.height = height;
++    gd_set_ui_physical_info(vc, &info);
+     qemu_console_set_ui_info(vc->gfx.dcl.con, &info, true);
+ }
+ 

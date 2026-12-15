@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 16:41:53 -0500
+Subject: [PATCH] virtio-input: virtio-touchpad, which shows gestures as two
+ fingers
+
+The host's touchpad gestures, as two fingers making them on a touchpad
+(INPUT_PROP_POINTER, multi-touch slots, BTN_TOOL_DOUBLETAP): a guest
+recognizes them again from the fingers as it would a real touchpad's.
+Positions are in eighths of the console's pixels (a resolution of 8), so
+fingers move as far as the host's did on the screen; they lift and go
+down again in the middle before reaching an edge.
+
+Its bitmaps are built without virtio_input_extend_config(), which skips
+code 0 (ABS_X, INPUT_PROP_POINTER).
+
+Document the virtio-input devices, the new one among them.
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 55463103ff..c628a05d8b 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2649,6 +2649,7 @@ virtio-input
+ M: Gerd Hoffmann <kraxel@redhat.com>
+ S: Odd Fixes
+ F: docs/system/devices/virtio/vhost-user-contrib.rst
++F: docs/system/devices/virtio/virtio-input.rst
+ F: hw/input/virtio-input*.c
+ F: hw/virtio/vhost-user-input.c
+ F: include/hw/virtio/virtio-input.h
+diff --git a/docs/system/devices/virtio/index.rst b/docs/system/devices/virtio/index.rst
+index c292101ade..383e6fcd78 100644
+--- a/docs/system/devices/virtio/index.rst
++++ b/docs/system/devices/virtio/index.rst
+@@ -21,6 +21,7 @@ can also be off-loaded to an external process via :ref:`vhost user
+    :maxdepth: 1
+ 
+    virtio-gpu.rst
++   virtio-input.rst
+    virtio-pmem.rst
+    virtio-snd.rst
+    vhost-user.rst
+diff --git a/docs/system/devices/virtio/virtio-input.rst b/docs/system/devices/virtio/virtio-input.rst
+new file mode 100644
+index 0000000000..60d237217b
+--- /dev/null
++++ b/docs/system/devices/virtio/virtio-input.rst
+@@ -0,0 +1,30 @@
++..
++   SPDX-License-Identifier: GPL-2.0-or-later
++
++VirtIO Input
++============
++
++The virtio-input devices pass input events to the guest as Linux evdev
++events, through a VirtIO queue.  Linux guests need a kernel built with
++the ``CONFIG_VIRTIO_INPUT`` option.
++
++Devices
++-------
++
++The following devices take their events from QEMU's input layer, that
++is from the UI or from QMP's ``input-send-event``:
++
++ * ``virtio-keyboard``: a keyboard.
++ * ``virtio-mouse``: a mouse, with relative motion, buttons, and wheels.
++ * ``virtio-tablet``: an absolute pointing device, with buttons and
++   wheels.
++ * ``virtio-multitouch``: a multi-touch screen.
++ * ``virtio-touchpad``: a touchpad on which the host's touchpad gestures
++   (two-finger scrolls and pinches, which window systems such as Wayland
++   report as such rather than as fingers) appear as two fingers making
++   them, for the guest to recognize as it would on a touchpad of its own.
++
++Each comes with a ``-pci`` suffix for PCI, and a ``-device`` suffix for
++MMIO.  Like other input devices, they can be bound to a display with the
++``display`` and ``head`` properties.  ``virtio-input-host`` passes the
++events of a host evdev device on instead (``evdev`` property).
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 1019d6b2e5..f99f9ee5b8 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "qemu/iov.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -22,6 +23,7 @@
+ #define VIRTIO_ID_NAME_MOUSE        "QEMU Virtio Mouse"
+ #define VIRTIO_ID_NAME_TABLET       "QEMU Virtio Tablet"
+ #define VIRTIO_ID_NAME_MULTITOUCH   "QEMU Virtio MultiTouch"
++#define VIRTIO_ID_NAME_TOUCHPAD     "QEMU Virtio Touchpad"
+ 
+ /* ----------------------------------------------------------------- */
+ 
+@@ -531,6 +533,284 @@ static const TypeInfo virtio_multitouch_info = {
+ 
+ /* ----------------------------------------------------------------- */
+ 
++/*
++ * A touchpad that shows the host's touchpad gestures (two-finger scrolls
++ * and pinches, which window systems report rather than the fingers) as
++ * two fingers making them, the way a touchpad reports fingers: a guest
++ * recognizes the gestures again from those.  Positions are in eighths of
++ * the console's pixels, a resolution of 8 (units per mm, to the guest):
++ * the fingers move as far as the host's did on the screen.
++ */
++#define TOUCHPAD_RES    8
++#define TOUCHPAD_MAX    0xffff
++/* the fingers' distance when they go down */
++#define TOUCHPAD_SPREAD (80 * TOUCHPAD_RES)
++
++static void touchpad_send(VirtIOInput *vinput, uint16_t type, uint16_t code,
++                          int32_t value)
++{
++    virtio_input_event event = {
++        .type  = cpu_to_le16(type),
++        .code  = cpu_to_le16(code),
++        .value = cpu_to_le32(value),
++    };
++
++    virtio_input_send(vinput, &event);
++}
++
++/* Sends where the fingers are, and the report's end. */
++static void touchpad_report(VirtIOInputTouchpad *tp)
++{
++    VirtIOInput *vinput = VIRTIO_INPUT(tp);
++    double r = TOUCHPAD_SPREAD * tp->scale / 2;
++    int i;
++
++    for (i = 0; i < 2; i++) {
++        double side = i ? 1 : -1;
++        int x = lround(tp->x + side * r * cos(tp->angle));
++        int y = lround(tp->y + side * r * sin(tp->angle));
++
++        x = MIN(MAX(x, 0), TOUCHPAD_MAX);
++        y = MIN(MAX(y, 0), TOUCHPAD_MAX);
++        touchpad_send(vinput, EV_ABS, ABS_MT_SLOT, i);
++        touchpad_send(vinput, EV_ABS, ABS_MT_POSITION_X, x);
++        touchpad_send(vinput, EV_ABS, ABS_MT_POSITION_Y, y);
++        if (!i) {
++            /* single-touch emulation: the first finger */
++            touchpad_send(vinput, EV_ABS, ABS_X, x);
++            touchpad_send(vinput, EV_ABS, ABS_Y, y);
++        }
++    }
++    touchpad_send(vinput, EV_SYN, SYN_REPORT, 0);
++}
++
++static void touchpad_down(VirtIOInputTouchpad *tp, bool pinching)
++{
++    VirtIOInput *vinput = VIRTIO_INPUT(tp);
++    int i;
++
++    tp->x = tp->y = TOUCHPAD_MAX / 2;
++    tp->scale = 1;
++    tp->angle = 0;
++    tp->down = true;
++    tp->pinching = pinching;
++    for (i = 0; i < 2; i++) {
++        touchpad_send(vinput, EV_ABS, ABS_MT_SLOT, i);
++        touchpad_send(vinput, EV_ABS, ABS_MT_TRACKING_ID,
++                      tp->next_id++ & TOUCHPAD_MAX);
++    }
++    touchpad_send(vinput, EV_KEY, BTN_TOUCH, 1);
++    touchpad_send(vinput, EV_KEY, BTN_TOOL_DOUBLETAP, 1);
++    touchpad_report(tp);
++}
++
++static void touchpad_up(VirtIOInputTouchpad *tp)
++{
++    VirtIOInput *vinput = VIRTIO_INPUT(tp);
++    int i;
++
++    if (!tp->down) {
++        return;
++    }
++    for (i = 0; i < 2; i++) {
++        touchpad_send(vinput, EV_ABS, ABS_MT_SLOT, i);
++        touchpad_send(vinput, EV_ABS, ABS_MT_TRACKING_ID, -1);
++    }
++    touchpad_send(vinput, EV_KEY, BTN_TOUCH, 0);
++    touchpad_send(vinput, EV_KEY, BTN_TOOL_DOUBLETAP, 0);
++    touchpad_send(vinput, EV_SYN, SYN_REPORT, 0);
++    tp->down = false;
++}
++
++/*
++ * Moves the fingers' centre, lifting and putting them back at the middle
++ * before they would leave the touchpad.
++ */
++static void touchpad_move(VirtIOInputTouchpad *tp, double dx, double dy)
++{
++    double x = tp->x + dx * TOUCHPAD_RES, y = tp->y + dy * TOUCHPAD_RES;
++    double margin = TOUCHPAD_MAX / 8.0;
++
++    if (x < margin || x > TOUCHPAD_MAX - margin ||
++        y < margin || y > TOUCHPAD_MAX - margin) {
++        double scale = tp->scale, angle = tp->angle;
++        bool pinching = tp->pinching;
++
++        touchpad_up(tp);
++        touchpad_down(tp, pinching);
++        tp->scale = scale;
++        tp->angle = angle;
++        x = tp->x + dx * TOUCHPAD_RES;
++        y = tp->y + dy * TOUCHPAD_RES;
++    }
++    tp->x = x;
++    tp->y = y;
++}
++
++static void virtio_touchpad_handle_event(DeviceState *dev, QemuConsole *src,
++                                         QemuInputEvent *evt)
++{
++    VirtIOInputTouchpad *tp = (VirtIOInputTouchpad *)dev;
++    InputGestureEvent *g = &evt->gesture;
++
++    if (evt->type != INPUT_EVENT_KIND_GESTURE) {
++        return;
++    }
++    switch (g->type) {
++    case INPUT_GESTURE_TYPE_SCROLL:
++        if (!tp->down || tp->pinching) {
++            touchpad_up(tp);
++            touchpad_down(tp, false);
++        }
++        touchpad_move(tp, g->dx, g->dy);
++        touchpad_report(tp);
++        break;
++    case INPUT_GESTURE_TYPE_SCROLL_END:
++        if (!tp->pinching) {
++            touchpad_up(tp);
++        }
++        break;
++    case INPUT_GESTURE_TYPE_PINCH_BEGIN:
++        touchpad_up(tp);
++        touchpad_down(tp, true);
++        break;
++    case INPUT_GESTURE_TYPE_PINCH_UPDATE:
++        if (!tp->down || !tp->pinching) {
++            touchpad_up(tp);
++            touchpad_down(tp, true);
++        }
++        touchpad_move(tp, g->dx, g->dy);
++        tp->scale = MIN(MAX(g->scale, 0.05), 40.0);
++        tp->angle += g->rotation * M_PI / 180;
++        touchpad_report(tp);
++        break;
++    case INPUT_GESTURE_TYPE_PINCH_END:
++        if (tp->pinching) {
++            touchpad_up(tp);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static const QemuInputHandler virtio_touchpad_handler = {
++    .name  = VIRTIO_ID_NAME_TOUCHPAD,
++    .mask  = INPUT_EVENT_MASK_GESTURE,
++    .event = virtio_touchpad_handle_event,
++    /* each event is a whole report */
++};
++
++static struct virtio_input_config virtio_touchpad_config[] = {
++    {
++        .select    = VIRTIO_INPUT_CFG_ID_NAME,
++        .size      = sizeof(VIRTIO_ID_NAME_TOUCHPAD),
++        .u.string  = VIRTIO_ID_NAME_TOUCHPAD,
++    },{
++        .select    = VIRTIO_INPUT_CFG_ID_DEVIDS,
++        .size      = sizeof(struct virtio_input_devids),
++        .u.ids     = {
++            .bustype = const_le16(BUS_VIRTUAL),
++            .vendor  = const_le16(0x0627), /* same we use for usb hid devices */
++            .product = const_le16(0x0004),
++            .version = const_le16(0x0001),
++        },
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_X,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(TOUCHPAD_MAX),
++        .u.abs.res = const_le32(TOUCHPAD_RES),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_Y,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(TOUCHPAD_MAX),
++        .u.abs.res = const_le32(TOUCHPAD_RES),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_SLOT,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(1),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_TRACKING_ID,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(TOUCHPAD_MAX),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_POSITION_X,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(TOUCHPAD_MAX),
++        .u.abs.res = const_le32(TOUCHPAD_RES),
++    },{
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = ABS_MT_POSITION_Y,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = const_le32(TOUCHPAD_MAX),
++        .u.abs.res = const_le32(TOUCHPAD_RES),
++    },
++    { /* end of list */ },
++};
++
++/*
++ * As virtio_input_extend_config(), but code 0 counts (ABS_X,
++ * INPUT_PROP_POINTER).
++ */
++static void virtio_touchpad_bits(VirtIOInput *vinput,
++                                 const unsigned short *codes, size_t count,
++                                 uint8_t select, uint8_t subsel)
++{
++    virtio_input_config ext = { .select = select, .subsel = subsel };
++    size_t i;
++
++    for (i = 0; i < count; i++) {
++        ext.u.bitmap[codes[i] / 8] |= 1 << (codes[i] % 8);
++        ext.size = MAX(ext.size, codes[i] / 8 + 1);
++    }
++    virtio_input_add_config(vinput, &ext);
++}
++
++static void virtio_touchpad_init(Object *obj)
++{
++    VirtIOInputHID *vhid = VIRTIO_INPUT_HID(obj);
++    VirtIOInput *vinput = VIRTIO_INPUT(obj);
++    unsigned short props[] = {
++        INPUT_PROP_POINTER,
++    };
++    unsigned short keys[] = {
++        BTN_TOUCH,
++        BTN_TOOL_FINGER,
++        BTN_TOOL_DOUBLETAP,
++    };
++    unsigned short abs_bits[] = {
++        ABS_X,
++        ABS_Y,
++        ABS_MT_SLOT,
++        ABS_MT_TRACKING_ID,
++        ABS_MT_POSITION_X,
++        ABS_MT_POSITION_Y,
++    };
++
++    vhid->handler = &virtio_touchpad_handler;
++    virtio_input_init_config(vinput, virtio_touchpad_config);
++    virtio_touchpad_bits(vinput, keys, ARRAY_SIZE(keys),
++                         VIRTIO_INPUT_CFG_EV_BITS, EV_KEY);
++    virtio_touchpad_bits(vinput, props, ARRAY_SIZE(props),
++                         VIRTIO_INPUT_CFG_PROP_BITS, 0);
++    virtio_touchpad_bits(vinput, abs_bits, ARRAY_SIZE(abs_bits),
++                         VIRTIO_INPUT_CFG_EV_BITS, EV_ABS);
++}
++
++static const TypeInfo virtio_touchpad_info = {
++    .name          = TYPE_VIRTIO_TOUCHPAD,
++    .parent        = TYPE_VIRTIO_INPUT_HID,
++    .instance_size = sizeof(VirtIOInputTouchpad),
++    .instance_init = virtio_touchpad_init,
++};
++
++/* ----------------------------------------------------------------- */
++
+ static void virtio_register_types(void)
+ {
+     type_register_static(&virtio_input_hid_info);
+@@ -538,6 +818,7 @@ static void virtio_register_types(void)
+     type_register_static(&virtio_mouse_info);
+     type_register_static(&virtio_tablet_info);
+     type_register_static(&virtio_multitouch_info);
++    type_register_static(&virtio_touchpad_info);
+ }
+ 
+ type_init(virtio_register_types)
+diff --git a/hw/virtio/virtio-input-pci.c b/hw/virtio/virtio-input-pci.c
+index cd35608460..e8e5f3f889 100644
+--- a/hw/virtio/virtio-input-pci.c
++++ b/hw/virtio/virtio-input-pci.c
+@@ -30,6 +30,7 @@ struct VirtIOInputPCI {
+ #define TYPE_VIRTIO_MOUSE_PCI      "virtio-mouse-pci"
+ #define TYPE_VIRTIO_TABLET_PCI     "virtio-tablet-pci"
+ #define TYPE_VIRTIO_MULTITOUCH_PCI "virtio-multitouch-pci"
++#define TYPE_VIRTIO_TOUCHPAD_PCI   "virtio-touchpad-pci"
+ OBJECT_DECLARE_SIMPLE_TYPE(VirtIOInputHIDPCI, VIRTIO_INPUT_HID_PCI)
+ 
+ struct VirtIOInputHIDPCI {
+@@ -111,6 +112,19 @@ static void virtio_multitouch_initfn(Object *obj)
+                                 TYPE_VIRTIO_MULTITOUCH);
+ }
+ 
++typedef struct VirtIOInputTouchpadPCI {
++    VirtIOPCIProxy parent_obj;
++    VirtIOInputTouchpad vdev;
++} VirtIOInputTouchpadPCI;
++
++static void virtio_touchpad_initfn(Object *obj)
++{
++    VirtIOInputTouchpadPCI *dev = (VirtIOInputTouchpadPCI *)obj;
++
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VIRTIO_TOUCHPAD);
++}
++
+ static const TypeInfo virtio_input_pci_info = {
+     .name          = TYPE_VIRTIO_INPUT_PCI,
+     .parent        = TYPE_VIRTIO_PCI,
+@@ -156,6 +170,13 @@ static const VirtioPCIDeviceTypeInfo virtio_multitouch_pci_info = {
+     .instance_init = virtio_multitouch_initfn,
+ };
+ 
++static const VirtioPCIDeviceTypeInfo virtio_touchpad_pci_info = {
++    .generic_name  = TYPE_VIRTIO_TOUCHPAD_PCI,
++    .parent        = TYPE_VIRTIO_INPUT_PCI,
++    .instance_size = sizeof(VirtIOInputTouchpadPCI),
++    .instance_init = virtio_touchpad_initfn,
++};
++
+ static void virtio_pci_input_register(void)
+ {
+     /* Base types: */
+@@ -167,6 +188,7 @@ static void virtio_pci_input_register(void)
+     virtio_pci_types_register(&virtio_mouse_pci_info);
+     virtio_pci_types_register(&virtio_tablet_pci_info);
+     virtio_pci_types_register(&virtio_multitouch_pci_info);
++    virtio_pci_types_register(&virtio_touchpad_pci_info);
+ }
+ 
+ type_init(virtio_pci_input_register)
+diff --git a/include/hw/virtio/virtio-input.h b/include/hw/virtio/virtio-input.h
+index 1e94f8a03d..1ad447dc40 100644
+--- a/include/hw/virtio/virtio-input.h
++++ b/include/hw/virtio/virtio-input.h
+@@ -31,6 +31,7 @@ OBJECT_DECLARE_TYPE(VirtIOInput, VirtIOInputClass,
+ #define TYPE_VIRTIO_MOUSE      "virtio-mouse-device"
+ #define TYPE_VIRTIO_TABLET     "virtio-tablet-device"
+ #define TYPE_VIRTIO_MULTITOUCH "virtio-multitouch-device"
++#define TYPE_VIRTIO_TOUCHPAD   "virtio-touchpad-device"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(VirtIOInputHID, VIRTIO_INPUT_HID)
+ #define VIRTIO_INPUT_HID_GET_PARENT_CLASS(obj) \
+@@ -91,6 +92,17 @@ struct VirtIOInputHID {
+     int                               ledstate;
+ };
+ 
++/* Two fingers on a touchpad, as the gestures they make. */
++typedef struct VirtIOInputTouchpad {
++    VirtIOInputHID                    parent_obj;
++    bool                              down;
++    bool                              pinching;
++    double                            x, y;      /* the fingers' centre */
++    double                            scale;     /* their spread's */
++    double                            angle;     /* their line's [rad] */
++    uint32_t                          next_id;
++} VirtIOInputTouchpad;
++
+ struct VirtIOInputHost {
+     VirtIOInput                       parent_obj;
+     char                              *evdev;

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:33:29 -0500
+Subject: [PATCH] Fix QNX build source list
+
+scripts/qnx/common.mk did not build loader_json.c or vk_loader_platform.c,
+so linking libvulkan.so failed with undefined references to the JSON and
+platform helpers.  It also built dev_ext_trampoline.c and phys_dev_ext.c,
+which reference the unknown-function trampolines that only exist in the
+assembly sources, which the QNX build does not have.
+
+Build the same sources as loader/CMakeLists.txt's NORMAL_LOADER_SRCS,
+which is what CMake builds when the assembly is unavailable.
+
+diff --git a/scripts/qnx/common.mk b/scripts/qnx/common.mk
+index f077ba0..5d9a3f0 100644
+--- a/scripts/qnx/common.mk
++++ b/scripts/qnx/common.mk
+@@ -20,11 +20,14 @@ NAME=vulkan
+ 
+ # Make the library
+ 
+-SRCS = cJSON.c debug_utils.c dev_ext_trampoline.c loader.c \
+-	phys_dev_ext.c trampoline.c wsi.c extension_manual.c \
++# loader/CMakeLists.txt's NORMAL_LOADER_SRCS.  OPT_LOADER_SRCS
++# (dev_ext_trampoline.c, phys_dev_ext.c) need the assembly for unknown
++# functions, which this build does not have.
++SRCS = cJSON.c debug_utils.c loader.c loader_json.c \
++	trampoline.c wsi.c extension_manual.c \
+ 	unknown_function_handling.c settings.c log.c allocation.c \
+ 	loader_environment.c gpa_helper.c terminator.c \
+-	vk_loader_core_trampolines.c
++	vk_loader_core_trampolines.c vk_loader_platform.c
+ 
+ LDFLAGS += -Wl,--unresolved-symbols=report-all -Wl,--no-undefined -Wl,-fPIC
+ 

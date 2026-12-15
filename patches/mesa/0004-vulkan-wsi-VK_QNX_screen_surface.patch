@@ -1,0 +1,1571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:20 -0500
+Subject: [PATCH] vulkan/wsi: VK_QNX_screen_surface
+
+A WSI for QNX Screen windows.  A swapchain's images are the window's own
+buffers (screen_create_window_buffers()), imported as dma-bufs by the
+file descriptor that Screen gives clients in each buffer's native image
+(WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD), in the buffer's layout: its stride
+and DRM format modifier.  On devg-virtgpu that file descriptor is a file
+of the buffer's blob, which Venus imports.  The window is for the display
+(SCREEN_USAGE_DISPLAY), so that Screen shows its buffers as they are
+where it covers the display.
+
+Screen takes no fences: a thread per swapchain waits for an image's
+rendering and posts it without blocking, and another takes buffers back
+as Screen releases them, for acquires.  A new swapchain for a window
+takes over its buffers from the old one without destroying them first,
+so that Screen shows the last frame until the new swapchain posts.  Where
+Screen runs on devg-virtgpu, a linear swapchain returns
+VK_SUBOPTIMAL_KHR when the host comes to scan out a tiled layout of its
+format directly.
+
+libscreen is loaded at run time, so that drivers still load where Screen
+is not installed.  The WSI needs vkGetMemoryFdPropertiesKHR, which the
+common code now looks up.  Venus records the dedicated image of imported
+memory too, which swapchain images now have.
+
+diff --git a/meson.build b/meson.build
+index 59c8d2d74d6..9706ad0170c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -509,8 +509,9 @@ with_platform_haiku = _platforms.contains('haiku')
+ with_platform_windows = _platforms.contains('windows')
+ with_platform_macos = _platforms.contains('macos')
+ with_platform_display = system_has_kms_drm and not cc.has_define('__ANDROID__')
+-# VK_KHR_display on devg-virtgpu's scanouts
++# VK_KHR_display on devg-virtgpu's scanouts, and VK_QNX_screen_surface
+ with_platform_qnx_display = host_machine.system() == 'qnx'
++with_platform_qnx_screen = host_machine.system() == 'qnx'
+ 
+ with_gfxstream_emulated_android = with_gfxstream_vk and with_platform_android and host_machine.system() == 'linux'
+ if with_gfxstream_emulated_android
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index 00b76ac2f27..eca629ef24e 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -142,7 +142,8 @@ endif
+ 
+ if with_platform_wayland or with_platform_x11 or \
+    (system_has_kms_drm and not with_platform_android) or \
+-   with_platform_windows or with_platform_qnx_display
++   with_platform_windows or with_platform_qnx_display or \
++   with_platform_qnx_screen
+   libvn_files += files('vn_wsi.c')
+   vn_c_args += '-DVN_USE_WSI_PLATFORM'
+ endif
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 6fe370204f1..4549facb730 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -390,6 +390,9 @@ vn_AllocateMemory(VkDevice device,
+    } else if (import_fd_info) {
+       result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo,
+                                                import_fd_info->fd);
++      /* swapchain images may have imported memory */
++      if (result == VK_SUCCESS)
++         vn_wsi_memory_info_init(mem, pAllocateInfo);
+    } else {
+       result = vn_device_memory_alloc(dev, mem, pAllocateInfo);
+       if (result == VK_SUCCESS)
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index 1d5d0afef29..f4eddf1fa88 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -59,6 +59,9 @@ static const struct vk_instance_extension_table
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+       .EXT_headless_surface = true,
+ #endif
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++      .QNX_screen_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .KHR_display = true,
+       .KHR_get_display_properties2 = true,
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index 53c4254d25c..0d8822eb1f6 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -60,6 +60,9 @@ if with_platform_display
+ elif with_platform_qnx_display
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
++if with_platform_qnx_screen
++  vulkan_wsi_list += '-DVK_USE_PLATFORM_SCREEN_QNX'
++endif
+ if with_xlib_lease
+   vulkan_wsi_deps += [dep_xlib_xrandr]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_XLIB_XRANDR_EXT'
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index b0fb64d6a4a..4906da8809e 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -43,6 +43,9 @@ if with_platform_display
+ elif with_platform_qnx_display
+   files_vulkan_wsi += files('wsi_common_qnx_display.c')
+ endif
++if with_platform_qnx_screen
++  files_vulkan_wsi += files('wsi_common_qnx_screen.c')
++endif
+ 
+ wsi_entrypoints = custom_target(
+   'wsi_entrypoints',
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index e7e077fa242..6863d3eaaab 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -218,8 +218,10 @@ wsi_device_init(struct wsi_device *wsi,
+    WSI_GET_CB(GetImageDrmFormatModifierPropertiesEXT);
+    WSI_GET_CB(GetImageMemoryRequirements);
+    WSI_GET_CB(GetImageSubresourceLayout);
+-   if (!wsi->sw)
++   if (!wsi->sw) {
+       WSI_GET_CB(GetMemoryFdKHR);
++      WSI_GET_CB(GetMemoryFdPropertiesKHR);
++   }
+    WSI_GET_CB(GetPhysicalDeviceCalibrateableTimeDomainsKHR);
+    WSI_GET_CB(GetPhysicalDeviceProperties);
+    WSI_GET_CB(GetPhysicalDeviceFormatProperties);
+@@ -263,6 +265,12 @@ wsi_device_init(struct wsi_device *wsi,
+       goto fail;
+ #endif
+ 
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   result = wsi_screen_init_wsi(wsi, alloc, display_fd);
++   if (result != VK_SUCCESS)
++      goto fail;
++#endif
++
+ #ifdef VK_USE_PLATFORM_METAL_EXT
+    result = wsi_metal_init_wsi(wsi, alloc, pdevice);
+    if (result != VK_SUCCESS)
+@@ -346,6 +354,9 @@ wsi_device_finish(struct wsi_device *wsi,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+    wsi_display_finish_wsi(wsi, alloc);
+ #endif
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++   wsi_screen_finish_wsi(wsi, alloc);
++#endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    wsi_wl_finish_wsi(wsi, alloc);
+ #endif
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index e71cf945bb4..473ee572124 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -52,7 +52,11 @@ struct vk_queue;
+ 
+ struct driOptionCache;
+ 
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_SCREEN + 1)
++#else
+ #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
++#endif
+ 
+ struct wsi_device {
+    /* Allocator for the instance */
+@@ -252,6 +256,7 @@ struct wsi_device {
+    WSI_CB(GetImageMemoryRequirements);
+    WSI_CB(GetImageSubresourceLayout);
+    WSI_CB(GetMemoryFdKHR);
++   WSI_CB(GetMemoryFdPropertiesKHR);
+    WSI_CB(GetPhysicalDeviceCalibrateableTimeDomainsKHR);
+    WSI_CB(GetPhysicalDeviceProperties);
+    WSI_CB(GetPhysicalDeviceFormatProperties);
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 58b592a481c..1367596687e 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -579,6 +579,14 @@ void
+ wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device,
+                              int fd);
+ 
++#ifdef VK_USE_PLATFORM_SCREEN_QNX
++VkResult wsi_screen_init_wsi(struct wsi_device *wsi_device,
++                             const VkAllocationCallbacks *alloc,
++                             int virtgpu_fd);
++void wsi_screen_finish_wsi(struct wsi_device *wsi_device,
++                           const VkAllocationCallbacks *alloc);
++#endif
++
+ VkResult wsi_headless_init_wsi(struct wsi_device *wsi_device,
+                                const VkAllocationCallbacks *alloc,
+                                VkPhysicalDevice physical_device);
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+new file mode 100644
+index 00000000000..43c393e0565
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -0,0 +1,1370 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_QNX_screen_surface: Vulkan on QNX Screen windows.
++ *
++ * A swapchain's images are the window's own buffers
++ * (screen_create_window_buffers()), which Screen's allocator makes: the
++ * application renders into them as they are, each imported by its memory's
++ * file descriptor as a dma-buf, with the buffer's layout (its stride and DRM
++ * format modifier).  Screen gives a client that file descriptor in the
++ * buffer's native image (WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD); with
++ * devg-virtgpu and Venus it is the file of the buffer's blob.  The window
++ * is for the display (SCREEN_USAGE_DISPLAY), so that Screen shows it as it
++ * is where it covers the display, and frames go from the GPU to the display
++ * with no copies.
++ *
++ * Screen takes no fences: a thread per swapchain waits for an image's
++ * rendering, then posts it (SCREEN_DONT_BLOCK, which returns at once);
++ * another takes buffers back as Screen releases them
++ * (screen_dequeue_window_render_buffer(), which blocks), for acquires.
++ * (libscreen allows the two at once.)  libscreen is loaded at run time, so
++ * that the driver still loads where Screen isn't.
++ */
++
++#include <devctl.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <unistd.h>
++
++#include <screen/iomsg.h> /* win_image_t */
++
++#include "c11/threads.h"
++#include "drm-uapi/drm_fourcc.h"
++#include "util/cnd_monotonic.h"
++#include "util/list.h"
++#include "util/os_time.h"
++#include "util/u_thread.h"
++#include "virtio/qnx/virtgpu_qnx.h"
++#include "vk_instance.h"
++#include "vk_physical_device.h"
++#include "vk_queue.h"
++#include "vk_util.h"
++#include "wsi_common_entrypoints.h"
++#include "wsi_common_private.h"
++
++/* ----- libscreen ---------------------------------------------------------- */
++
++static struct {
++   once_flag once;
++   bool ok;
++#define SCREEN_FN(name, ...) int (*name)(__VA_ARGS__)
++   SCREEN_FN(get_window_property_iv, screen_window_t, int, int *);
++   SCREEN_FN(get_window_property_pv, screen_window_t, int, void **);
++   SCREEN_FN(set_window_property_iv, screen_window_t, int, const int *);
++   SCREEN_FN(create_window_buffers, screen_window_t, int);
++   SCREEN_FN(destroy_window_buffers, screen_window_t);
++   SCREEN_FN(get_buffer_property_pv, screen_buffer_t, int, void **);
++   SCREEN_FN(post_window, screen_window_t, screen_buffer_t, int, const int *,
++             int);
++   SCREEN_FN(dequeue_window_render_buffer, screen_buffer_t *, screen_window_t,
++             int);
++#undef SCREEN_FN
++} screen;
++
++static void
++screen_load(void)
++{
++   void *lib = dlopen("libscreen.so.1", RTLD_NOW | RTLD_LOCAL);
++   if (!lib)
++      return;
++#define LOAD(name)                                                            \
++   screen.name = (__typeof__(screen.name))dlsym(lib, "screen_" #name);        \
++   if (!screen.name)                                                          \
++      return;
++   LOAD(get_window_property_iv);
++   LOAD(get_window_property_pv);
++   LOAD(set_window_property_iv);
++   LOAD(create_window_buffers);
++   LOAD(destroy_window_buffers);
++   LOAD(get_buffer_property_pv);
++   LOAD(post_window);
++   LOAD(dequeue_window_render_buffer);
++#undef LOAD
++   screen.ok = true;
++}
++
++static bool
++screen_loaded(void)
++{
++   call_once(&screen.once, screen_load);
++   return screen.ok;
++}
++
++/* ----- the platform ------------------------------------------------------- */
++
++struct wsi_screen_swapchain;
++
++struct wsi_screen {
++   struct wsi_interface base;
++   const VkAllocationCallbacks *alloc;
++
++   /* each window's swapchain (the one that has its buffers), under mutex */
++   mtx_t mutex;
++   struct list_head chains;
++
++   /* devg-virtgpu, if Screen's displays are its (what the host scans out
++    * directly), under mutex: -1 if not, -2 until opened.  The driver's own
++    * if it gave one, else opened here (and closed with the WSI).
++    */
++   int virtgpu_fd;
++   bool owns_virtgpu_fd;
++};
++
++static struct wsi_screen *
++wsi_screen_get(struct wsi_device *wsi_device)
++{
++   return (struct wsi_screen *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_SCREEN];
++}
++
++/* The Vulkan formats of Screen's, and Screen's for opaque windows. */
++static const struct {
++   VkFormat vk;
++   int screen;
++   int screen_opaque;
++} formats[] = {
++   {VK_FORMAT_B8G8R8A8_SRGB, SCREEN_FORMAT_RGBA8888, SCREEN_FORMAT_RGBX8888},
++   {VK_FORMAT_B8G8R8A8_UNORM, SCREEN_FORMAT_RGBA8888, SCREEN_FORMAT_RGBX8888},
++   {VK_FORMAT_R8G8B8A8_SRGB, SCREEN_FORMAT_BGRA8888, SCREEN_FORMAT_BGRX8888},
++   {VK_FORMAT_R8G8B8A8_UNORM, SCREEN_FORMAT_BGRA8888, SCREEN_FORMAT_BGRX8888},
++};
++
++static const VkPresentModeKHR present_modes[] = {
++   VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
++};
++
++/* At most this many images (minImageCount above it gets this many). */
++#define WSI_SCREEN_MAX_IMAGES 8
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateScreenSurfaceQNX(VkInstance _instance,
++                           const VkScreenSurfaceCreateInfoQNX *pCreateInfo,
++                           const VkAllocationCallbacks *pAllocator,
++                           VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SCREEN_SURFACE_CREATE_INFO_QNX);
++
++   VkIcdSurfaceScreen *surface =
++      vk_alloc2(&instance->alloc, pAllocator, sizeof(*surface), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_SCREEN;
++   surface->context = pCreateInfo->context;
++   surface->window = pCreateInfo->window;
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkBool32 VKAPI_CALL
++wsi_GetPhysicalDeviceScreenPresentationSupportQNX(VkPhysicalDevice physicalDevice,
++                                                  uint32_t queueFamilyIndex,
++                                                  struct _screen_window *window)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_device *wsi_device = pdevice->wsi_device;
++   return wsi_device->queue_supports_blit & BITFIELD64_BIT(queueFamilyIndex) &&
++          screen_loaded();
++}
++
++static VkResult
++wsi_screen_surface_get_support(VkIcdSurfaceBase *surface,
++                               struct wsi_device *wsi_device,
++                               uint32_t queueFamilyIndex, VkBool32 *pSupported)
++{
++   *pSupported = wsi_device->queue_supports_blit & BITFIELD64_BIT(queueFamilyIndex) &&
++                 screen_loaded();
++   return VK_SUCCESS;
++}
++
++/* The DRM format of one of the Screen formats above. */
++static uint32_t
++screen_fourcc(int format)
++{
++   switch (format) {
++   case SCREEN_FORMAT_RGBA8888:
++      return DRM_FORMAT_ARGB8888;
++   case SCREEN_FORMAT_RGBX8888:
++      return DRM_FORMAT_XRGB8888;
++   case SCREEN_FORMAT_BGRA8888:
++      return DRM_FORMAT_ABGR8888;
++   case SCREEN_FORMAT_BGRX8888:
++      return DRM_FORMAT_XBGR8888;
++   default:
++      return 0;
++   }
++}
++
++/* devg-virtgpu, or -1. */
++static int
++wsi_screen_virtgpu(struct wsi_screen *wsi)
++{
++   mtx_lock(&wsi->mutex);
++   if (wsi->virtgpu_fd == -2) {
++      wsi->virtgpu_fd = open(VIRTGPU_QNX_PATH, O_RDWR | O_CLOEXEC);
++      wsi->owns_virtgpu_fd = true;
++   }
++   const int fd = wsi->virtgpu_fd;
++   mtx_unlock(&wsi->mutex);
++   return fd;
++}
++
++/* The generation of devg-virtgpu's displays (0 if it has none). */
++static uint32_t
++host_generation(int fd)
++{
++   struct virtgpu_qnx_display_info *info = malloc(sizeof(*info));
++   uint32_t generation = 0;
++   if (info && !devctl(fd, DCMD_VIRTGPU_DISPLAY_INFO, info, sizeof(*info), NULL))
++      generation = info->generation;
++   free(info);
++   return generation;
++}
++
++/* Whether the host scans out buffers of the format in a layout other than
++ * linear (on the first display, which Screen's buffers mostly go to).
++ */
++static bool
++host_scans_out_tiled(int fd, uint32_t fourcc)
++{
++   struct virtgpu_qnx_scanout_formats *formats = calloc(1, sizeof(*formats));
++   bool tiled = false;
++   if (formats && !devctl(fd, DCMD_VIRTGPU_SCANOUT_FORMATS, formats,
++                          sizeof(*formats), NULL)) {
++      for (uint32_t i = 0;
++           i < formats->count && i < VIRTGPU_QNX_MAX_SCANOUT_FORMATS; i++) {
++         const uint64_t modifier = formats->formats[i].modifier;
++         tiled |= formats->formats[i].fourcc == fourcc &&
++                  modifier != DRM_FORMAT_MOD_LINEAR &&
++                  modifier != DRM_FORMAT_MOD_INVALID;
++      }
++   }
++   free(formats);
++   return tiled;
++}
++
++/* The window's size (its buffers', if it has none). */
++static VkExtent2D
++window_extent(screen_window_t window)
++{
++   int size[2] = {0, 0};
++   if (screen.get_window_property_iv(window, SCREEN_PROPERTY_SIZE, size) ||
++       size[0] <= 0 || size[1] <= 0)
++      screen.get_window_property_iv(window, SCREEN_PROPERTY_BUFFER_SIZE, size);
++   return (VkExtent2D){MAX2(size[0], 0), MAX2(size[1], 0)};
++}
++
++static VkResult
++wsi_screen_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
++                                     struct wsi_device *wsi_device,
++                                     const void *info_next,
++                                     VkSurfaceCapabilities2KHR *caps2)
++{
++   VkIcdSurfaceScreen *surface = (VkIcdSurfaceScreen *)icd_surface;
++   VkSurfaceCapabilitiesKHR *caps = &caps2->surfaceCapabilities;
++   if (!screen_loaded())
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   /* One shown, one queued, one to render to; two work too. */
++   caps->minImageCount = 2;
++   caps->maxImageCount = WSI_SCREEN_MAX_IMAGES;
++   /* Screen scales buffers to the window: any size does. */
++   caps->currentExtent = window_extent(surface->window);
++   if (!caps->currentExtent.width || !caps->currentExtent.height)
++      caps->currentExtent = (VkExtent2D){UINT32_MAX, UINT32_MAX};
++   caps->minImageExtent = (VkExtent2D){1, 1};
++   caps->maxImageExtent = (VkExtent2D){wsi_device->maxImageDimension2D,
++                                       wsi_device->maxImageDimension2D};
++   caps->maxImageArrayLayers = 1;
++   caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++                                   VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
++                                   VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++
++   VkImageUsageFlags usage = wsi_caps_get_image_usage();
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++   if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
++      usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++   caps->supportedUsageFlags = usage;
++
++   vk_foreach_struct(sType, ext, caps2->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR:
++         ((VkSurfaceProtectedCapabilitiesKHR *)ext)->supportsProtected = VK_FALSE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
++         VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = caps->minImageExtent;
++         scaling->maxScaledImageExtent = caps->maxImageExtent;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
++         /* (FIFO and mailbox differ in what the present thread posts) */
++         const VkSurfacePresentModeKHR *mode =
++            vk_find_struct_const(info_next, SURFACE_PRESENT_MODE_EXT);
++         VkSurfacePresentModeCompatibilityKHR *compat = ext;
++         if (!compat->pPresentModes) {
++            compat->presentModeCount = 1;
++         } else if (compat->presentModeCount) {
++            compat->presentModeCount = 1;
++            compat->pPresentModes[0] =
++               mode ? mode->presentMode : VK_PRESENT_MODE_FIFO_KHR;
++         }
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT: {
++         VkSwapchainFlagsSurfaceCapabilitiesEXT *flags = ext;
++         if (pdevice->supported_extensions.KHR_present_id2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
++         if (pdevice->supported_extensions.KHR_present_wait2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
++         if (pdevice->supported_extensions.KHR_swapchain_mutable_format)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
++         ((VkSurfaceCapabilitiesPresentId2KHR *)ext)->presentId2Supported = VK_TRUE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
++         ((VkSurfaceCapabilitiesPresentWait2KHR *)ext)->presentWait2Supported = VK_TRUE;
++         break;
++      default:
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_screen_surface_get_formats(VkIcdSurfaceBase *surface,
++                               struct wsi_device *wsi_device,
++                               uint32_t *pSurfaceFormatCount,
++                               VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         f->format = formats[i].vk;
++         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_screen_surface_get_formats2(VkIcdSurfaceBase *surface,
++                                struct wsi_device *wsi_device,
++                                const void *info_next,
++                                uint32_t *pSurfaceFormatCount,
++                                VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         f->surfaceFormat.format = formats[i].vk;
++         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_screen_surface_get_present_modes(VkIcdSurfaceBase *surface,
++                                     struct wsi_device *wsi_device,
++                                     uint32_t *pPresentModeCount,
++                                     VkPresentModeKHR *pPresentModes)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes,
++                          pPresentModeCount);
++   for (uint32_t i = 0; i < ARRAY_SIZE(present_modes); i++) {
++      vk_outarray_append_typed(VkPresentModeKHR, &out, m) {
++         *m = present_modes[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_screen_surface_get_present_rectangles(VkIcdSurfaceBase *icd_surface,
++                                          struct wsi_device *wsi_device,
++                                          uint32_t *pRectCount, VkRect2D *pRects)
++{
++   VkIcdSurfaceScreen *surface = (VkIcdSurfaceScreen *)icd_surface;
++   if (!screen_loaded())
++      return VK_ERROR_SURFACE_LOST_KHR;
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D){.extent = window_extent(surface->window)};
++   }
++   return vk_outarray_status(&out);
++}
++
++/* ----- swapchains --------------------------------------------------------- */
++
++enum wsi_screen_image_state {
++   WSI_SCREEN_IMAGE_SCREEN,   /* Screen has it (posted, or not given yet) */
++   WSI_SCREEN_IMAGE_FREE,     /* the application may acquire it */
++   WSI_SCREEN_IMAGE_ACQUIRED, /* the application has it */
++   WSI_SCREEN_IMAGE_QUEUED,   /* presented, to be posted */
++};
++
++struct wsi_screen_image {
++   struct wsi_image base;
++   screen_buffer_t buffer;
++   enum wsi_screen_image_state state;
++   uint64_t free_seq; /* when it became free: the oldest is acquired first */
++   uint64_t present_id;
++   uint32_t damage_count;
++   int damage[4 * 16]; /* x, y, w, h each; none: all of it */
++};
++
++struct wsi_screen_swapchain {
++   struct wsi_swapchain base;
++   struct wsi_screen *wsi;
++   screen_window_t window;
++   VkExtent2D extent;
++
++   /* the layout of the window's buffers, which the images have */
++   VkSubresourceLayout plane;
++   VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_modifier;
++   int fds[WSI_SCREEN_MAX_IMAGES]; /* the buffers', in this process (Screen's) */
++
++   mtx_t mutex;
++   struct u_cnd_monotonic cond;
++   thrd_t present_thread, dequeue_thread;
++   bool present_started, dequeue_started;
++   bool stop;          /* the threads end (the present thread once it has
++                        * posted what was presented) */
++   bool has_buffers;   /* the window's buffers are this swapchain's */
++   bool in_dequeue;    /* the dequeue thread waits in Screen */
++   /*
++    * The dequeue thread, left waiting in Screen when another swapchain took
++    * the window's buffers over (it ends at the window's next post), ends
++    * on its own; if the swapchain is destroyed first, it frees it.
++    */
++   bool dequeue_detached, dequeue_exited, orphaned;
++   VkAllocationCallbacks alloc; /* for the dequeue thread to free it */
++   VkResult status;    /* VK_SUCCESS, or what acquires and presents return */
++   bool suboptimal;    /* the window has another size now, or a better
++                        * layout than its buffers' is to be had */
++   int screen_format;  /* the buffers' (SCREEN_FORMAT_*) */
++   uint32_t fourcc;    /* the buffers' (DRM_FORMAT_*) */
++   uint32_t host_generation; /* devg-virtgpu's displays', as last seen */
++   uint64_t host_checked_ns;
++   uint64_t free_seq;
++   uint32_t with_screen; /* images Screen has */
++
++   /* presented images, in order */
++   uint32_t queue[WSI_SCREEN_MAX_IMAGES];
++   uint32_t queue_head;
++   uint32_t queue_count;
++   uint64_t presented_id;
++
++   struct list_head link; /* in wsi->chains, under wsi->mutex */
++
++   struct wsi_screen_image images[0];
++};
++
++/*
++ * Whether a linear swapchain is to be made again in a better layout.  The
++ * host shows buffers it scans out directly better than those it composites,
++ * and which layouts it scans out changes with its displays (as the window
++ * showing the guest's display comes to cover a monitor, say).  This only
++ * asks for a better layout, once for each change of the host's displays,
++ * so that a swapchain made linear again (because the GPU can't render the
++ * layout) stays so.
++ */
++static bool
++wsi_screen_better_layout(struct wsi_screen_swapchain *chain)
++{
++   if (chain->explicit_modifier.drmFormatModifier != 0 || !chain->fourcc)
++      return false;
++   /* ask devg-virtgpu at most every 250 ms */
++   const uint64_t now = os_time_get_nano();
++   if (now - chain->host_checked_ns < 250000000)
++      return false;
++   chain->host_checked_ns = now;
++   const int fd = wsi_screen_virtgpu(chain->wsi);
++   if (fd < 0)
++      return false;
++   const uint32_t generation = host_generation(fd);
++   if (generation == chain->host_generation)
++      return false;
++   chain->host_generation = generation;
++   return host_scans_out_tiled(fd, chain->fourcc);
++}
++
++static struct wsi_image *
++wsi_screen_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
++                                   uint32_t image_index)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++   return &chain->images[image_index].base;
++}
++
++static int
++image_of_buffer(const struct wsi_screen_swapchain *chain, screen_buffer_t buffer)
++{
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].buffer == buffer)
++         return i;
++   }
++   return -1;
++}
++
++static void
++abs_timeout(uint64_t timeout_ns, struct timespec *ts)
++{
++   const int64_t abs = os_time_get_absolute_timeout(timeout_ns);
++   ts->tv_sec = abs / 1000000000;
++   ts->tv_nsec = abs % 1000000000;
++}
++
++static VkResult
++wsi_screen_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                        const VkAcquireNextImageInfoKHR *info,
++                                        uint32_t *image_index)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++   struct timespec deadline;
++   const bool forever = info->timeout == UINT64_MAX;
++   if (!forever)
++      abs_timeout(info->timeout, &deadline);
++
++   mtx_lock(&chain->mutex);
++   VkResult result;
++   for (;;) {
++      if (chain->status != VK_SUCCESS) {
++         result = chain->status;
++         break;
++      }
++
++      /* Of the free images, the one Screen gave back first. */
++      int found = -1;
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (chain->images[i].state == WSI_SCREEN_IMAGE_FREE &&
++             (found < 0 || chain->images[i].free_seq < chain->images[found].free_seq))
++            found = i;
++      }
++      if (found >= 0) {
++         chain->images[found].state = WSI_SCREEN_IMAGE_ACQUIRED;
++         *image_index = found;
++         result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
++         break;
++      }
++
++      if (!info->timeout) {
++         result = VK_NOT_READY;
++         break;
++      }
++      if (forever) {
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                           &deadline) == thrd_timedout) {
++         result = VK_TIMEOUT;
++         break;
++      }
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++static VkResult
++wsi_screen_swapchain_release_images(struct wsi_swapchain *wsi_chain,
++                                    uint32_t count, const uint32_t *indices)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++   mtx_lock(&chain->mutex);
++   for (uint32_t i = 0; i < count; i++) {
++      struct wsi_screen_image *image = &chain->images[indices[i]];
++      if (image->state == WSI_SCREEN_IMAGE_ACQUIRED) {
++         image->state = WSI_SCREEN_IMAGE_FREE;
++         image->free_seq = ++chain->free_seq;
++      }
++   }
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->mutex);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_screen_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
++                                   uint32_t image_index, uint64_t present_id,
++                                   const VkPresentRegionKHR *damage)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++   struct wsi_screen_image *image = &chain->images[image_index];
++
++   /* What changed, as Screen takes it (where it composites, a guide to
++    * what to redraw; all of it if there are too many).
++    */
++   image->damage_count = 0;
++   if (damage && damage->pRectangles &&
++       damage->rectangleCount <= ARRAY_SIZE(image->damage) / 4) {
++      for (uint32_t i = 0; i < damage->rectangleCount; i++) {
++         const VkRectLayerKHR *r = &damage->pRectangles[i];
++         int *d = &image->damage[4 * image->damage_count++];
++         d[0] = r->offset.x;
++         d[1] = r->offset.y;
++         d[2] = r->extent.width;
++         d[3] = r->extent.height;
++      }
++   }
++
++   mtx_lock(&chain->mutex);
++   VkResult result = chain->status;
++   if (result == VK_SUCCESS) {
++      assert(chain->queue_count < ARRAY_SIZE(chain->queue));
++      image->state = WSI_SCREEN_IMAGE_QUEUED;
++      image->present_id = present_id;
++      chain->queue[(chain->queue_head + chain->queue_count) %
++                   ARRAY_SIZE(chain->queue)] = image_index;
++      chain->queue_count++;
++      u_cnd_monotonic_broadcast(&chain->cond);
++      if (chain->suboptimal)
++         result = VK_SUBOPTIMAL_KHR;
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++static VkResult
++wsi_screen_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
++                                      uint64_t present_id, uint64_t timeout)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++   struct timespec deadline;
++   const bool forever = timeout == UINT64_MAX;
++   if (!forever)
++      abs_timeout(timeout, &deadline);
++
++   mtx_lock(&chain->mutex);
++   VkResult result = VK_SUCCESS;
++   while (chain->presented_id < present_id) {
++      if (chain->status != VK_SUCCESS) {
++         result = chain->status;
++         break;
++      }
++      if (!timeout) {
++         result = VK_TIMEOUT;
++         break;
++      }
++      if (forever) {
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                           &deadline) == thrd_timedout) {
++         result = chain->presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
++         break;
++      }
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++/*
++ * Posts each presented image once its rendering is done.  Screen shows it
++ * at the window's next vsync, and the image it replaces comes back through
++ * the dequeue thread.  FIFO posts every image (Screen queues them); mailbox
++ * keeps one at most waiting in Screen besides the one it shows, and of the
++ * images presented meanwhile posts the newest, giving the others back.
++ */
++static int
++wsi_screen_present_thread(void *data)
++{
++   struct wsi_screen_swapchain *chain = data;
++
++   u_thread_setname("wsi present");
++
++   const bool mailbox = chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR;
++
++   mtx_lock(&chain->mutex);
++   for (;;) {
++      while (!chain->stop &&
++             !(chain->queue_count && (!mailbox || chain->with_screen <= 1)))
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      if (!chain->queue_count)
++         break; /* stopped, with nothing left to post */
++
++      if (mailbox) {
++         while (chain->queue_count > 1) {
++            struct wsi_screen_image *replaced =
++               &chain->images[chain->queue[chain->queue_head]];
++            replaced->state = WSI_SCREEN_IMAGE_FREE;
++            replaced->free_seq = ++chain->free_seq;
++            chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
++            chain->queue_count--;
++         }
++         u_cnd_monotonic_broadcast(&chain->cond);
++      }
++
++      const uint32_t index = chain->queue[chain->queue_head];
++      chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
++      chain->queue_count--;
++      struct wsi_screen_image *image = &chain->images[index];
++      mtx_unlock(&chain->mutex);
++
++      /* The image's rendering (and release to the display) must be done:
++       * Screen may show it at once.
++       */
++      VkResult result =
++         chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[index], VK_TRUE,
++                                        UINT64_MAX);
++      int err = 0;
++      if (result == VK_SUCCESS &&
++          screen.post_window(chain->window, image->buffer, image->damage_count,
++                             image->damage_count ? image->damage : NULL,
++                             SCREEN_DONT_BLOCK))
++         err = errno;
++
++      /* A window resized since wants another swapchain, as does one
++       * that the host would show better in another layout.
++       */
++      const VkExtent2D extent = window_extent(chain->window);
++      const bool better_layout =
++         !err && result == VK_SUCCESS && wsi_screen_better_layout(chain);
++
++      mtx_lock(&chain->mutex);
++      if (result != VK_SUCCESS || err) {
++         if (chain->status == VK_SUCCESS)
++            chain->status =
++               result != VK_SUCCESS ? result : VK_ERROR_SURFACE_LOST_KHR;
++         image->state = WSI_SCREEN_IMAGE_FREE;
++         image->free_seq = ++chain->free_seq;
++      } else {
++         image->state = WSI_SCREEN_IMAGE_SCREEN;
++         chain->with_screen++;
++         if (image->present_id > chain->presented_id)
++            chain->presented_id = image->present_id;
++         if ((extent.width && extent.height &&
++              (extent.width != chain->extent.width ||
++               extent.height != chain->extent.height)) ||
++             better_layout)
++            chain->suboptimal = true;
++      }
++      u_cnd_monotonic_broadcast(&chain->cond);
++   }
++   mtx_unlock(&chain->mutex);
++   return 0;
++}
++
++/* Marks an image free that Screen gave back.  Must hold chain->mutex. */
++static void
++wsi_screen_image_back(struct wsi_screen_swapchain *chain, screen_buffer_t buffer)
++{
++   const int index = image_of_buffer(chain, buffer);
++   if (index >= 0 && chain->images[index].state == WSI_SCREEN_IMAGE_SCREEN) {
++      chain->images[index].state = WSI_SCREEN_IMAGE_FREE;
++      chain->images[index].free_seq = ++chain->free_seq;
++      chain->with_screen--;
++      u_cnd_monotonic_broadcast(&chain->cond);
++   }
++}
++
++/*
++ * Gives a buffer that Screen gave back to a stopped swapchain to the one
++ * that has the window's buffers now, if it took them as they were (the
++ * same buffers); whether it did.  Must hold wsi->mutex (not chain->mutex).
++ */
++static bool
++wsi_screen_forward_buffer(struct wsi_screen_swapchain *chain, screen_buffer_t buffer)
++{
++   mtx_lock(&chain->mutex);
++   const bool stopped = chain->stop;
++   mtx_unlock(&chain->mutex);
++   if (!stopped)
++      return false;
++   list_for_each_entry(struct wsi_screen_swapchain, other, &chain->wsi->chains, link) {
++      if (other->window == chain->window && other->has_buffers &&
++          image_of_buffer(other, buffer) >= 0) {
++         mtx_lock(&other->mutex);
++         wsi_screen_image_back(other, buffer);
++         mtx_unlock(&other->mutex);
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Takes buffers back from Screen as it releases them. */
++static int
++wsi_screen_dequeue_thread(void *data)
++{
++   struct wsi_screen_swapchain *chain = data;
++
++   u_thread_setname("wsi dequeue");
++
++   mtx_lock(&chain->mutex);
++   for (;;) {
++      while (!chain->stop && !chain->with_screen)
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      if (chain->stop)
++         break;
++      chain->in_dequeue = true;
++      mtx_unlock(&chain->mutex);
++
++      /* (ends with an error when the window's buffers are destroyed, or
++       * replaced and the window posted again)
++       */
++      screen_buffer_t buffer;
++      const int ret =
++         screen.dequeue_window_render_buffer(&buffer, chain->window, 0);
++
++      /* A buffer this swapchain gave up with the window's buffers (to one
++       * that took them as they are) is that one's now.
++       */
++      mtx_lock(&chain->wsi->mutex);
++      if (!ret && wsi_screen_forward_buffer(chain, buffer)) {
++         mtx_unlock(&chain->wsi->mutex);
++         mtx_lock(&chain->mutex);
++         chain->in_dequeue = false;
++         continue;
++      }
++      mtx_unlock(&chain->wsi->mutex);
++
++      mtx_lock(&chain->mutex);
++      chain->in_dequeue = false;
++      if (ret) {
++         if (!chain->stop && chain->status == VK_SUCCESS)
++            chain->status = VK_ERROR_SURFACE_LOST_KHR;
++         u_cnd_monotonic_broadcast(&chain->cond);
++         break;
++      }
++      wsi_screen_image_back(chain, buffer);
++   }
++   chain->dequeue_exited = true;
++   const bool orphaned = chain->orphaned;
++   mtx_unlock(&chain->mutex);
++   if (orphaned) {
++      /* the rest of it went with vkDestroySwapchainKHR */
++      u_cnd_monotonic_destroy(&chain->cond);
++      mtx_destroy(&chain->mutex);
++      const VkAllocationCallbacks alloc = chain->alloc;
++      vk_free(&alloc, chain);
++   }
++   return 0;
++}
++
++/*
++ * Stops the swapchain's threads (the present thread once it has posted
++ * what was presented), and gives up the window's buffers if it has them:
++ * destroys them, which ends the dequeue thread's wait, or, for another
++ * swapchain of the window (hand_over), leaves them for it to replace, so
++ * that Screen shows the last frame until that one posts (destroyed, the
++ * window would show nothing meanwhile).  The dequeue thread, if waiting
++ * in Screen then, ends at that post.  Must not hold wsi->mutex.
++ */
++static void
++wsi_screen_swapchain_stop(struct wsi_screen_swapchain *chain, VkResult status,
++                          bool hand_over)
++{
++   mtx_lock(&chain->mutex);
++   chain->stop = true;
++   if (chain->status == VK_SUCCESS)
++      chain->status = status;
++   /* (it can't start waiting now: it sees stop first) */
++   const bool dequeue_waits = chain->in_dequeue;
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->mutex);
++
++   if (chain->present_started) {
++      thrd_join(chain->present_thread, NULL);
++      chain->present_started = false;
++   }
++   mtx_lock(&chain->wsi->mutex);
++   const bool has_buffers = chain->has_buffers;
++   chain->has_buffers = false;
++   list_delinit(&chain->link);
++   mtx_unlock(&chain->wsi->mutex);
++   if (has_buffers && !hand_over)
++      screen.destroy_window_buffers(chain->window);
++   if (chain->dequeue_started) {
++      if (has_buffers && hand_over && dequeue_waits) {
++         thrd_detach(chain->dequeue_thread);
++         chain->dequeue_detached = true;
++      } else {
++         thrd_join(chain->dequeue_thread, NULL);
++      }
++      chain->dequeue_started = false;
++   }
++}
++
++static VkResult
++wsi_screen_swapchain_destroy(struct wsi_swapchain *wsi_chain,
++                             const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_screen_swapchain *chain = (struct wsi_screen_swapchain *)wsi_chain;
++
++   wsi_screen_swapchain_stop(chain, VK_ERROR_OUT_OF_DATE_KHR, false);
++
++   /* Presents' command buffers may still be in flight. */
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->base.fences && chain->base.fences[i] != VK_NULL_HANDLE)
++         chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[i], VK_TRUE,
++                                        UINT64_MAX);
++   }
++   for (uint32_t i = 0; i < chain->base.image_count; i++)
++      wsi_destroy_image(&chain->base, &chain->images[i].base);
++   wsi_swapchain_finish(&chain->base);
++
++   if (chain->dequeue_detached) {
++      mtx_lock(&chain->mutex);
++      const bool exited = chain->dequeue_exited;
++      chain->orphaned = !exited;
++      mtx_unlock(&chain->mutex);
++      if (!exited)
++         return VK_SUCCESS; /* its dequeue thread frees it */
++   }
++   u_cnd_monotonic_destroy(&chain->cond);
++   mtx_destroy(&chain->mutex);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++/*
++ * The command buffers presenting an image run (for each queue family): a
++ * release to the foreign queue, Screen and the display, so that what the
++ * application rendered is all in memory, not partly in the GPU's caches,
++ * when they read it.
++ */
++static VkResult
++wsi_screen_finish_image(const struct wsi_swapchain *chain,
++                        const struct wsi_image_info *info,
++                        struct wsi_image *image)
++{
++   const struct wsi_device *wsi = chain->wsi;
++   const uint32_t count = chain->blit.queue ? 1 : wsi->queue_family_count;
++   VkResult result;
++
++   image->blit.cmd_buffers =
++      vk_zalloc(&chain->alloc, sizeof(VkCommandBuffer) * count, 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!image->blit.cmd_buffers)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (!chain->cmd_pools[i])
++         continue;
++      const VkCommandBufferAllocateInfo alloc_info = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++         .commandPool = chain->cmd_pools[i],
++         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++         .commandBufferCount = 1,
++      };
++      result = wsi->AllocateCommandBuffers(chain->device, &alloc_info,
++                                           &image->blit.cmd_buffers[i]);
++      if (result != VK_SUCCESS)
++         return result;
++
++      VkCommandBuffer cmd = image->blit.cmd_buffers[i];
++      const VkCommandBufferBeginInfo begin = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++      };
++      wsi->BeginCommandBuffer(cmd, &begin);
++      const bool exclusive =
++         info->create.sharingMode == VK_SHARING_MODE_EXCLUSIVE;
++      const uint32_t family =
++         chain->blit.queue ? chain->blit.queue->queue_family_index : i;
++      const VkImageMemoryBarrier release = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++         .dstAccessMask = 0,
++         .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .srcQueueFamilyIndex =
++            exclusive ? family : VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex =
++            exclusive ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
++         .image = image->image,
++         .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .levelCount = 1,
++            .layerCount = 1,
++         },
++      };
++      wsi->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL,
++                              0, NULL, 1, &release);
++      result = wsi->EndCommandBuffer(cmd);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++/* An image's memory: its Screen buffer's, imported by its file descriptor. */
++static VkResult
++wsi_screen_import_mem(const struct wsi_swapchain *wsi_chain,
++                      const struct wsi_image_info *info,
++                      struct wsi_image *image)
++{
++   const struct wsi_screen_swapchain *chain =
++      container_of(wsi_chain, const struct wsi_screen_swapchain, base);
++   const struct wsi_screen_image *simage =
++      container_of(image, const struct wsi_screen_image, base);
++   const uint32_t index = simage - chain->images;
++   const struct wsi_device *wsi = wsi_chain->wsi;
++   const VkDevice device = wsi_chain->device;
++
++   /* (Vulkan takes the file descriptor it imports) */
++   const int fd = dup(chain->fds[index]);
++   if (fd < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   VkMemoryFdPropertiesKHR fd_props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
++   };
++   VkResult result = wsi->GetMemoryFdPropertiesKHR(
++      device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(device, image->image, &reqs);
++   const uint32_t types = fd_props.memoryTypeBits & reqs.memoryTypeBits;
++   if (result != VK_SUCCESS || !types) {
++      close(fd);
++      return result != VK_SUCCESS ? result : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   const VkImportMemoryFdInfoKHR import = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .fd = fd,
++   };
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .pNext = &import,
++      .image = image->image,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &dedicated,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex = ffs(types) - 1,
++   };
++   result = wsi->AllocateMemory(device, &memory_info, &wsi_chain->alloc,
++                                &image->memory);
++   if (result != VK_SUCCESS) {
++      close(fd);
++      return result;
++   }
++
++   image->drm_modifier = chain->explicit_modifier.drmFormatModifier;
++   image->num_planes = 1;
++   image->sizes[0] = reqs.size;
++   image->row_pitches[0] = chain->plane.rowPitch;
++   image->offsets[0] = chain->plane.offset;
++   return VK_SUCCESS;
++}
++
++/*
++ * Gives the window buffers for the swapchain: sets the window up, takes the
++ * buffers from the swapchain that has them, and makes new ones.
++ */
++static VkResult
++wsi_screen_make_buffers(struct wsi_screen_swapchain *chain,
++                        const VkSwapchainCreateInfoKHR *pCreateInfo,
++                        int format)
++{
++   screen_window_t window = chain->window;
++
++   /* The swapchain that has the window's buffers now (the old one, usually)
++    * gives them up: it is out of date.
++    */
++   struct wsi_screen *wsi = chain->wsi;
++   struct wsi_screen_swapchain *owner = NULL;
++   mtx_lock(&wsi->mutex);
++   list_for_each_entry(struct wsi_screen_swapchain, other, &wsi->chains, link) {
++      if (other->window == window)
++         owner = other;
++   }
++   mtx_unlock(&wsi->mutex);
++   /*
++    * Buffers the window has are replaced, not destroyed first, so that
++    * Screen shows the last frame until this swapchain posts (a resize
++    * otherwise shows a frame without the window); if these are to be the
++    * same (size, format, count), this swapchain takes them as they are, as
++    * Screen would keep them: those it has stay its, the others are free.
++    */
++   const bool same = owner && owner->extent.width == pCreateInfo->imageExtent.width &&
++                     owner->extent.height == pCreateInfo->imageExtent.height &&
++                     owner->screen_format == format &&
++                     owner->base.image_count == chain->base.image_count;
++   if (owner)
++      wsi_screen_swapchain_stop(owner, VK_ERROR_OUT_OF_DATE_KHR, true);
++   else
++      screen.destroy_window_buffers(window); /* (the application's, if any) */
++
++   int usage = 0;
++   screen.get_window_property_iv(window, SCREEN_PROPERTY_USAGE, &usage);
++   /* For Vulkan, and for the display, so that Screen shows the buffers as
++    * they are where the window covers it.
++    */
++   usage |= SCREEN_USAGE_VULKAN | SCREEN_USAGE_DISPLAY;
++   const int size[2] = {pCreateInfo->imageExtent.width,
++                        pCreateInfo->imageExtent.height};
++   /* Mailbox too (the present thread gives back what newer presents
++    * replace): with 0, Screen gives back the image it shows as soon as
++    * another is posted, while the display may still read it.
++    */
++   const int interval = 1;
++   if (screen.set_window_property_iv(window, SCREEN_PROPERTY_USAGE, &usage) ||
++       screen.set_window_property_iv(window, SCREEN_PROPERTY_FORMAT, &format) ||
++       screen.set_window_property_iv(window, SCREEN_PROPERTY_BUFFER_SIZE, size) ||
++       screen.set_window_property_iv(window, SCREEN_PROPERTY_SWAP_INTERVAL,
++                                     &interval))
++      return VK_ERROR_SURFACE_LOST_KHR;
++   if (!same && screen.create_window_buffers(window, chain->base.image_count))
++      return VK_ERROR_SURFACE_LOST_KHR;
++   screen_buffer_t buffers[WSI_SCREEN_MAX_IMAGES];
++   if (screen.get_window_property_pv(window, SCREEN_PROPERTY_BUFFERS,
++                                     (void **)buffers))
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   /* Their memory and layout, which must be the same for all. */
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      win_image_t *img = NULL;
++      if (screen.get_buffer_property_pv(buffers[i],
++                                        SCREEN_PROPERTY_NATIVE_IMAGE,
++                                        (void **)&img) ||
++          !img || !(img->share_flags & WIN_IMAGE_SHARE_FLAG_DVADDR_AS_FD))
++         return VK_ERROR_INITIALIZATION_FAILED;
++      const VkSubresourceLayout plane = {
++         .offset = img->offset,
++         .rowPitch = img->strides[0],
++      };
++      if (i == 0) {
++         chain->plane = plane;
++         chain->explicit_modifier.drmFormatModifier = img->modifier;
++      } else if (plane.offset != chain->plane.offset ||
++                 plane.rowPitch != chain->plane.rowPitch ||
++                 img->modifier != chain->explicit_modifier.drmFormatModifier) {
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++      chain->images[i].buffer = buffers[i];
++      chain->fds[i] = (int)(intptr_t)img->dvaddr;
++      chain->images[i].state = WSI_SCREEN_IMAGE_SCREEN;
++   }
++   chain->with_screen = chain->base.image_count;
++
++   /* (Atomically with the stopped swapchain's dequeue thread, which gives
++    * this one what Screen gives back once it has the buffers.)
++    */
++   mtx_lock(&wsi->mutex);
++   if (same) {
++      mtx_lock(&owner->mutex);
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         const int index = image_of_buffer(owner, buffers[i]);
++         if (index < 0 || owner->images[index].state != WSI_SCREEN_IMAGE_SCREEN) {
++            chain->images[i].state = WSI_SCREEN_IMAGE_FREE;
++            chain->images[i].free_seq = ++chain->free_seq;
++            chain->with_screen--;
++         }
++      }
++      mtx_unlock(&owner->mutex);
++   }
++   chain->has_buffers = true;
++   list_addtail(&chain->link, &wsi->chains);
++   mtx_unlock(&wsi->mutex);
++
++   /* Screen gives all of new ones at first (and any it gave back since). */
++   screen_buffer_t buffer;
++   mtx_lock(&chain->mutex);
++   while (chain->with_screen) {
++      mtx_unlock(&chain->mutex);
++      const int ret = screen.dequeue_window_render_buffer(&buffer, window,
++                                                          SCREEN_DONT_BLOCK);
++      mtx_lock(&chain->mutex);
++      if (ret)
++         break;
++      wsi_screen_image_back(chain, buffer);
++   }
++   mtx_unlock(&chain->mutex);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_screen_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                                    VkDevice device,
++                                    struct wsi_device *wsi_device,
++                                    const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                    const VkAllocationCallbacks *pAllocator,
++                                    struct wsi_swapchain **swapchain_out)
++{
++   VkIcdSurfaceScreen *surface = (VkIcdSurfaceScreen *)icd_surface;
++   struct wsi_screen *wsi = wsi_screen_get(wsi_device);
++   VkResult result;
++
++   if (!screen_loaded() || !wsi_device->GetMemoryFdPropertiesKHR)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   int format = 0;
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
++      if (formats[i].vk == pCreateInfo->imageFormat)
++         format = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
++                     ? formats[i].screen_opaque
++                     : formats[i].screen;
++   }
++   if (!format)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   const uint32_t num_images =
++      CLAMP(pCreateInfo->minImageCount, 2, WSI_SCREEN_MAX_IMAGES);
++   struct wsi_screen_swapchain *chain =
++      vk_zalloc(pAllocator, sizeof(*chain) + num_images * sizeof(chain->images[0]),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* Images are imported (the CPU image path's buffer blit, with presents
++    * running wsi_screen_finish_image()'s command buffers instead).
++    */
++   const struct wsi_cpu_image_params image_params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo,
++                               &image_params.base, pAllocator);
++   if (result != VK_SUCCESS) {
++      vk_free(pAllocator, chain);
++      return result;
++   }
++   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT) {
++      wsi_swapchain_finish(&chain->base);
++      vk_free(pAllocator, chain);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   chain->base.destroy = wsi_screen_swapchain_destroy;
++   chain->base.get_wsi_image = wsi_screen_swapchain_get_wsi_image;
++   chain->base.acquire_next_image = wsi_screen_swapchain_acquire_next_image;
++   chain->base.release_images = wsi_screen_swapchain_release_images;
++   chain->base.queue_present = wsi_screen_swapchain_queue_present;
++   chain->base.wait_for_present = wsi_screen_swapchain_wait_for_present;
++   chain->base.wait_for_present2 = wsi_screen_swapchain_wait_for_present;
++   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.image_count = num_images;
++
++   chain->wsi = wsi;
++   chain->alloc = *pAllocator;
++   chain->window = surface->window;
++   chain->extent = pCreateInfo->imageExtent;
++   list_inithead(&chain->link);
++   mtx_init(&chain->mutex, mtx_plain);
++   u_cnd_monotonic_init(&chain->cond);
++   chain->explicit_modifier = (VkImageDrmFormatModifierExplicitCreateInfoEXT){
++      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++      .drmFormatModifierPlaneCount = 1,
++      .pPlaneLayouts = &chain->plane,
++   };
++
++   chain->screen_format = format;
++   chain->fourcc = screen_fourcc(format);
++   {
++      const int fd = wsi_screen_virtgpu(wsi);
++      chain->host_generation = fd >= 0 ? host_generation(fd) : 0;
++      chain->host_checked_ns = os_time_get_nano();
++   }
++
++   uint32_t created = 0;
++   result = wsi_screen_make_buffers(chain, pCreateInfo, format);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   /* The images, of the buffers' layout. */
++   struct wsi_image_info *info = &chain->base.image_info;
++   wsi_destroy_image_info(&chain->base, info);
++   result = wsi_configure_image(&chain->base, pCreateInfo,
++                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++                                info);
++   if (result != VK_SUCCESS)
++      goto fail;
++   info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   __vk_append_struct(&info->create, &chain->explicit_modifier);
++   info->create_mem = wsi_screen_import_mem;
++   info->finish_create = wsi_screen_finish_image;
++
++   for (; created < num_images; created++) {
++      result = wsi_create_image(&chain->base, info, &chain->images[created].base);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
++   if (thrd_create(&chain->dequeue_thread, wsi_screen_dequeue_thread, chain) !=
++       thrd_success) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail;
++   }
++   chain->dequeue_started = true;
++   if (thrd_create(&chain->present_thread, wsi_screen_present_thread, chain) !=
++       thrd_success) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail;
++   }
++   chain->present_started = true;
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++
++fail:
++   wsi_screen_swapchain_stop(chain, result, false);
++   for (uint32_t i = 0; i < created; i++)
++      wsi_destroy_image(&chain->base, &chain->images[i].base);
++   u_cnd_monotonic_destroy(&chain->cond);
++   mtx_destroy(&chain->mutex);
++   wsi_swapchain_finish(&chain->base);
++   vk_free(pAllocator, chain);
++   return result;
++}
++
++VkResult
++wsi_screen_init_wsi(struct wsi_device *wsi_device,
++                    const VkAllocationCallbacks *alloc,
++                    int virtgpu_fd)
++{
++   struct wsi_screen *wsi =
++      vk_zalloc(alloc, sizeof(*wsi), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!wsi)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   wsi->alloc = alloc;
++   wsi->virtgpu_fd = virtgpu_fd >= 0 ? virtgpu_fd : -2;
++   mtx_init(&wsi->mutex, mtx_plain);
++   list_inithead(&wsi->chains);
++
++   wsi->base.get_support = wsi_screen_surface_get_support;
++   wsi->base.get_capabilities2 = wsi_screen_surface_get_capabilities2;
++   wsi->base.get_formats = wsi_screen_surface_get_formats;
++   wsi->base.get_formats2 = wsi_screen_surface_get_formats2;
++   wsi->base.get_present_modes = wsi_screen_surface_get_present_modes;
++   wsi->base.get_present_rectangles = wsi_screen_surface_get_present_rectangles;
++   wsi->base.create_swapchain = wsi_screen_surface_create_swapchain;
++
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_SCREEN] = &wsi->base;
++   return VK_SUCCESS;
++}
++
++void
++wsi_screen_finish_wsi(struct wsi_device *wsi_device,
++                      const VkAllocationCallbacks *alloc)
++{
++   struct wsi_screen *wsi = wsi_screen_get(wsi_device);
++   if (!wsi)
++      return;
++   if (wsi->owns_virtgpu_fd && wsi->virtgpu_fd >= 0)
++      close(wsi->virtgpu_fd);
++   mtx_destroy(&wsi->mutex);
++   vk_free(alloc, wsi);
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_SCREEN] = NULL;
++}

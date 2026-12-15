@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:32:52 -0500
+Subject: [PATCH] virtio-input: send horizontal wheel steps, and nothing for
+ wheel releases
+
+A wheel step comes from UIs as a button press and release.  The press
+became REL_WHEEL, but the release fell through to the button map, so
+each step up or down was followed by a stray EV_KEY BTN_GEAR_UP or
+BTN_GEAR_DOWN release; the horizontal wheel buttons were not mapped at
+all and only logged.  Send REL_HWHEEL for the horizontal ones (and
+advertise it for the mouse and the tablet), and nothing for releases.
+
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index f99f9ee5b8..322bc6a35d 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -96,12 +96,22 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
+         virtio_input_send(vinput, &event);
+         break;
+     case INPUT_EVENT_KIND_BTN:
+-        if ((evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
+-             evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) &&
+-            evt->btn.down) {
++        /* a wheel's click is a step of it (its release nothing) */
++        if (evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
++            evt->btn.button == INPUT_BUTTON_WHEEL_DOWN ||
++            evt->btn.button == INPUT_BUTTON_WHEEL_LEFT ||
++            evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT) {
++            InputButton btn = evt->btn.button;
++
++            if (!evt->btn.down) {
++                break;
++            }
+             event.type  = cpu_to_le16(EV_REL);
+-            event.code  = cpu_to_le16(REL_WHEEL);
+-            event.value = cpu_to_le32(evt->btn.button == INPUT_BUTTON_WHEEL_UP
++            event.code  = cpu_to_le16(btn == INPUT_BUTTON_WHEEL_UP ||
++                                      btn == INPUT_BUTTON_WHEEL_DOWN
++                                      ? REL_WHEEL : REL_HWHEEL);
++            event.value = cpu_to_le32(btn == INPUT_BUTTON_WHEEL_UP ||
++                                      btn == INPUT_BUTTON_WHEEL_RIGHT
+                                       ? 1 : -1);
+             virtio_input_send(vinput, &event);
+         } else if (keymap_button[evt->btn.button]) {
+@@ -347,7 +357,7 @@ static struct virtio_input_config virtio_mouse_config[] = {
+         .subsel    = EV_REL,
+         .size      = 2,
+         .u.bitmap  = {
+-            (1 << REL_X) | (1 << REL_Y),
++            (1 << REL_X) | (1 << REL_Y) | (1 << REL_HWHEEL),
+             (1 << (REL_WHEEL - 8))
+         },
+     },
+@@ -408,7 +418,7 @@ static struct virtio_input_config virtio_tablet_config[] = {
+         .subsel    = EV_REL,
+         .size      = 2,
+         .u.bitmap  = {
+-            0,
++            (1 << REL_HWHEEL),
+             (1 << (REL_WHEEL - 8))
+         },
+     },{

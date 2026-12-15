@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] virtio-input: virtio-touchpad: lift the fingers on reset
+
+A reset in the middle of a gesture left the device with two fingers down
+that the guest's new driver never saw go down: it was sent their
+positions without a contact, up to the end of the gesture.
+
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 7bfc22dc19..9d9ce63f70 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -757,6 +757,15 @@ static void virtio_touchpad_handle_event(DeviceState *dev, QemuConsole *src,
+     }
+ }
+ 
++/* A driver that starts over finds no fingers on the touchpad. */
++static void virtio_touchpad_change_active(VirtIOInput *vinput)
++{
++    VirtIOInputTouchpad *tp = (VirtIOInputTouchpad *)vinput;
++
++    tp->down = false;
++    virtio_input_hid_change_active(vinput);
++}
++
+ static const QemuInputHandler virtio_touchpad_handler = {
+     .name  = VIRTIO_ID_NAME_TOUCHPAD,
+     .mask  = INPUT_EVENT_MASK_GESTURE,
+@@ -865,11 +874,19 @@ static void virtio_touchpad_init(Object *obj)
+                          VIRTIO_INPUT_CFG_EV_BITS, EV_ABS);
+ }
+ 
++static void virtio_touchpad_class_init(ObjectClass *klass, const void *data)
++{
++    VirtIOInputClass *vic = VIRTIO_INPUT_CLASS(klass);
++
++    vic->change_active = virtio_touchpad_change_active;
++}
++
+ static const TypeInfo virtio_touchpad_info = {
+     .name          = TYPE_VIRTIO_TOUCHPAD,
+     .parent        = TYPE_VIRTIO_INPUT_HID,
+     .instance_size = sizeof(VirtIOInputTouchpad),
+     .instance_init = virtio_touchpad_init,
++    .class_init    = virtio_touchpad_class_init,
+ };
+ 
+ /* ----------------------------------------------------------------- */

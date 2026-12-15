@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:36:14 -0500
+Subject: [PATCH] ui/wayland: tell the guest what keys type, and the lock key
+ state
+
+With xkbcommon, keep the seat's keymap and its state, and pass on with
+each key the keysym it types and its keycap (the keysym of its first
+level in the current layout), for a guest keyboard that takes them
+(virtio-keyboard with keysyms=on).  Send the keyboard's lock state too
+when it changes, and when a window gets the keyboard focus, so that the
+guest's Caps Lock and Num Lock follow the host's.  Without xkbcommon,
+keys go as they did, as evdev codes only.
+
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 037e18bcee..ee8498a6c7 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2417,9 +2417,11 @@ SRST
+         guest paces itself to the monitor the window is on, variable
+         refresh included. The guest also learns that monitor's refresh
+         rate, physical size, subpixel layout, and variable refresh
+-        range. Ctrl-Alt-F toggles full screen, and Ctrl-Alt-G grabs the
+-        pointer (for guests without an absolute pointing device).
+-        (Since 11.2) Valid parameters are:
++        range. With xkbcommon, a ``virtio-keyboard`` with ``keysyms=on``
++        learns what keys type in the host's keyboard layout, and the
++        host's lock key state. Ctrl-Alt-F toggles full screen, and
++        Ctrl-Alt-G grabs the pointer (for guests without an absolute
++        pointing device). (Since 11.2) Valid parameters are:
+ 
+         ``full-screen=on|off`` : Start in fullscreen mode
+ 
+diff --git a/ui/meson.build b/ui/meson.build
+index f7ef319f0e..926afd7fd6 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -192,6 +192,7 @@ endif
+ if wayland_client.found() and pixman.found()
+   wayland_ui_ss = ss.source_set()
+   wayland_ui_ss.add(wayland_client, pixman, gbm, files('wayland-display.c'))
++  wayland_ui_ss.add(when: xkbcommon, if_true: xkbcommon)
+   wayland_ui_ss.add_all(wayland_ss)
+   ui_modules += {'wayland' : wayland_ui_ss}
+ endif
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 80e9106dc0..624d29c4f0 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -27,6 +27,9 @@
+ #include <sys/sysmacros.h>
+ #include <linux/input-event-codes.h>
+ #include <wayland-client.h>
++#ifdef CONFIG_XKBCOMMON
++#include <xkbcommon/xkbcommon.h>
++#endif
+ 
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+@@ -228,6 +231,15 @@ static struct {
+     WlFeedback *feedback;
+ 
+     WlWindow *keyboard_focus;
++#ifdef CONFIG_XKBCOMMON
++    /* the seat's keymap and state, for what keys type */
++    struct xkb_context *xkb;
++    struct xkb_keymap *keymap;
++    struct xkb_state *xkb_state;
++#endif
++    /* the lock state the focused window's guest was last told (if told) */
++    bool locks_sent;
++    bool caps_lock, num_lock, scroll_lock;
+     WlWindow *pointer_focus;
+     uint32_t pointer_serial;
+     double pointer_x, pointer_y;
+@@ -1417,15 +1429,110 @@ static const struct wl_pointer_listener pointer_listener = {
+ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard,
+                             uint32_t format, int32_t fd, uint32_t size)
+ {
+-    /* keys come as evdev codes, which is what QEMU maps */
++    /*
++     * Keys go to the guest as evdev's codes, as they come; the keymap says
++     * what they type too, for a guest keyboard that takes that.
++     */
++#ifdef CONFIG_XKBCOMMON
++    struct xkb_keymap *keymap = NULL;
++    char *map;
++
++    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
++        map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        if (map != MAP_FAILED) {
++            if (!wld.xkb) {
++                wld.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
++            }
++            if (wld.xkb) {
++                keymap = xkb_keymap_new_from_buffer(
++                    wld.xkb, map, strnlen(map, size),
++                    XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
++            }
++            munmap(map, size);
++        }
++    }
++    if (wld.xkb_state) {
++        xkb_state_unref(wld.xkb_state);
++        wld.xkb_state = NULL;
++    }
++    if (wld.keymap) {
++        xkb_keymap_unref(wld.keymap);
++    }
++    wld.keymap = keymap;
++    if (keymap) {
++        wld.xkb_state = xkb_state_new(keymap);
++    } else {
++        warn_report("wayland: no keymap; the guest gets keys only");
++    }
++#endif
+     close(fd);
+ }
+ 
++#ifdef CONFIG_XKBCOMMON
++/*
++ * A keysym as QemuInputKeyEvent has it: a character's beyond Latin-1, of
++ * the legacy blocks, in its Unicode form.
++ */
++static uint32_t keysym_for_guest(xkb_keysym_t sym)
++{
++    uint32_t c;
++
++    if (sym <= 0xff || (sym & 0xff000000) || (sym & 0xff00) == 0xff00) {
++        return sym;
++    }
++    c = xkb_keysym_to_utf32(sym);
++    return c ? 0x1000000 | c : sym;
++}
++
++/* Whether the state's LED (else its locked modifier) of that name is on. */
++static bool lock_on(const char *led, const char *mod)
++{
++    int on = xkb_state_led_name_is_active(wld.xkb_state, led);
++
++    if (on < 0 && mod) {
++        on = xkb_state_mod_name_is_active(wld.xkb_state, mod,
++                                          XKB_STATE_MODS_LOCKED);
++    }
++    return on > 0;
++}
++#endif
++
++/* Tells the focused window's guest the keyboard's lock state, if changed. */
++static void keyboard_send_locks(void)
++{
++#ifdef CONFIG_XKBCOMMON
++    WlWindow *win = wld.keyboard_focus;
++    bool caps, num, scroll;
++
++    if (!win || !wld.xkb_state) {
++        return;
++    }
++    caps = lock_on(XKB_LED_NAME_CAPS, XKB_MOD_NAME_CAPS);
++    num = lock_on(XKB_LED_NAME_NUM, XKB_MOD_NAME_NUM);
++    scroll = lock_on(XKB_LED_NAME_SCROLL, NULL);
++    if (wld.locks_sent && caps == wld.caps_lock && num == wld.num_lock &&
++        scroll == wld.scroll_lock) {
++        return;
++    }
++    wld.caps_lock = caps;
++    wld.num_lock = num;
++    wld.scroll_lock = scroll;
++    wld.locks_sent = true;
++    qemu_input_event_send_locks(win->dcl.con, caps, num, scroll);
++#endif
++}
++
+ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
+                            uint32_t serial, struct wl_surface *surface,
+                            struct wl_array *keys)
+ {
++    /*
++     * (Keys held as it comes aren't the guest's: their releases are let
++     * through only for keys it saw pressed.  The modifiers event that
++     * follows says what's held and locked.)
++     */
+     wld.keyboard_focus = window_of_surface(surface);
++    wld.locks_sent = false;
+ }
+ 
+ static void keyboard_leave(void *data, struct wl_keyboard *keyboard,
+@@ -1445,6 +1552,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
+ {
+     WlWindow *win = wld.keyboard_focus;
+     bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
++    uint32_t keysym = 0, keycap = 0;
+ 
+     if (!win || key >= KEY_CNT) {
+         return;
+@@ -1463,8 +1571,25 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
+         }
+         return;
+     }
++#ifdef CONFIG_XKBCOMMON
++    /* what it types: with the modifiers as they are (they follow keys) */
++    if (wld.xkb_state) {
++        const xkb_keycode_t code = key + 8; /* (XKB's are evdev's + 8) */
++        const xkb_keysym_t *syms;
++        xkb_layout_index_t layout = xkb_state_key_get_layout(wld.xkb_state,
++                                                             code);
++
++        keysym = keysym_for_guest(xkb_state_key_get_one_sym(wld.xkb_state,
++                                                            code));
++        if (layout != XKB_LAYOUT_INVALID &&
++            xkb_keymap_key_get_syms_by_level(wld.keymap, code, layout, 0,
++                                             &syms) == 1) {
++            keycap = keysym_for_guest(syms[0]);
++        }
++    }
++#endif
+     /* Wayland's keys are evdev's codes, which is what QEMU takes */
+-    qkbd_state_key_event(win->kbd, key, down);
++    qkbd_state_key_event_sym(win->kbd, key, down, keysym, keycap);
+ }
+ 
+ static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard,
+@@ -1472,11 +1597,19 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard,
+                                uint32_t latched, uint32_t locked,
+                                uint32_t group)
+ {
++#ifdef CONFIG_XKBCOMMON
++    if (wld.xkb_state) {
++        xkb_state_update_mask(wld.xkb_state, depressed, latched, locked, 0, 0,
++                              group);
++    }
++#endif
++    keyboard_send_locks();
+ }
+ 
+ static void keyboard_repeat_info(void *data, struct wl_keyboard *keyboard,
+                                  int32_t rate, int32_t delay)
+ {
++    /* (the guest repeats keys itself, as with a keyboard of its own) */
+ }
+ 
+ static const struct wl_keyboard_listener keyboard_listener = {

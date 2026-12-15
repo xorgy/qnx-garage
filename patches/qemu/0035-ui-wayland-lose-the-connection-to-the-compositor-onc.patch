@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:30 -0500
+Subject: [PATCH] ui/wayland: lose the connection to the compositor once
+
+After the connection was lost, each refresh of the display tried to flush
+it, reported the loss again, and asked for another shutdown, for as long
+as the VM took to shut down (or, with -action shutdown=pause, forever).
+Remember that it is gone, and show nothing more: the guest's fences then
+signal without the UI.
+
+Also leave EPIPE for the read side to find, as libwayland recommends: a
+compositor that hung up may have sent an error that says why.
+
+diff --git a/ui/wayland-display.c b/ui/wayland-display.c
+index 96cad11816..d07a22039d 100644
+--- a/ui/wayland-display.c
++++ b/ui/wayland-display.c
+@@ -262,6 +262,7 @@ static struct {
+     WlWindow *touching;   /* the window the guest's BTN_TOUCH is down on */
+ 
+     bool writing;
++    bool lost;              /* the connection is gone */
+     GPtrArray *windows;
+ } wld;
+ 
+@@ -763,7 +764,7 @@ static void window_present_shm(WlWindow *win)
+     WlBuffer *b = NULL;
+     int w, h;
+ 
+-    if (!win->ds || !win->configured || win->shm_frame_pending) {
++    if (!win->ds || !win->configured || win->shm_frame_pending || wld.lost) {
+         return;
+     }
+     w = surface_width(win->ds);
+@@ -2108,7 +2109,7 @@ static void wl_scanout_flush(DisplayChangeListener *dcl, uint32_t x,
+     QemuDmaBuf *d = win->scanout_dmabuf;
+     WlBuffer *b;
+ 
+-    if (!win->scanout || !d || !win->configured) {
++    if (!win->scanout || !d || !win->configured || wld.lost) {
+         return;
+     }
+     if (win->texture_dmabuf == d) {
+@@ -2458,6 +2459,10 @@ static const struct wl_registry_listener registry_listener = {
+ 
+ static void wl_lost(void)
+ {
++    if (wld.lost) {
++        return;
++    }
++    wld.lost = true;
+     error_report("wayland: lost the connection to the compositor: %s",
+                  strerror(wl_display_get_error(wld.dpy)));
+     qemu_set_fd_handler(wl_display_get_fd(wld.dpy), NULL, NULL, NULL);
+@@ -2473,10 +2478,19 @@ static void wl_write(void *opaque)
+ 
+ static void wl_flush(void)
+ {
+-    int ret = wl_display_flush(wld.dpy);
+-    bool writing = ret < 0 && errno == EAGAIN;
++    bool writing;
++    int ret;
+ 
+-    if (ret < 0 && errno != EAGAIN) {
++    if (wld.lost) {
++        return;
++    }
++    ret = wl_display_flush(wld.dpy);
++    writing = ret < 0 && errno == EAGAIN;
++    /*
++     * A compositor that hung up may have said why (a protocol error):
++     * wl_read() gets to that, and to the end of the connection.
++     */
++    if (ret < 0 && errno != EAGAIN && errno != EPIPE) {
+         wl_lost();
+         return;
+     }

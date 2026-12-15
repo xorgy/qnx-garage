@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 12:10:18 -0500
+Subject: [PATCH] virtio-gpu-virgl: signal flush fences once the UI has drawn
+ the frame
+
+A guest presenting to a scanout has no way to learn when the host showed
+a frame: a fenced RESOURCE_FLUSH signals as soon as virglrenderer is
+done, while GTK draws the guest's dma-buf later, on its frame clock.  So
+guests either pace themselves blindly, which judders against the host's
+refresh, or not at all.
+
+When the UI leaves a draw of the flushed dma-buf pending, keep the
+flush's fence until the UI has drawn (it unblocks the console after the
+draw's GPU work), or 100 ms have passed (a hidden window draws nothing;
+the virtio_gpu_draw_fence_timeout trace event tells when that happens).
+That makes the fence the guest's vblank, in step with the host's window.
+Neither the synchronous nor the asynchronous fence callbacks signal
+such a fence.  UIs that draw synchronously leave nothing pending, and
+fences signal as before.  The UI tells the console about pending draws
+with qemu_console_set_gl_draw_pending().
+
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 223a085922..540561092d 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -55,6 +55,7 @@ virtio_gpu_cmd_ctx_submit(uint32_t ctx, uint32_t size) "ctx 0x%x, size %d"
+ virtio_gpu_update_cursor(uint32_t scanout, uint32_t x, uint32_t y, const char *type, uint32_t res) "scanout %d, x %d, y %d, %s, res 0x%x"
+ virtio_gpu_fence_ctrl(uint64_t fence, uint32_t type) "fence 0x%" PRIx64 ", type 0x%x"
+ virtio_gpu_fence_resp(uint64_t fence) "fence 0x%" PRIx64
++virtio_gpu_draw_fence_timeout(void) ""
+ virtio_gpu_inc_inflight_fences(uint32_t inflight) "in-flight+ %u"
+ virtio_gpu_dec_inflight_fences(uint32_t inflight) "in-flight- %u"
+ virtio_gpu_cmd_suspended(uint32_t cmd) "cmd 0x%x"
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 2b7a41c466..5faef72b7c 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -58,6 +58,13 @@ static void virtio_gpu_gl_flushed(VirtIOGPUBase *b)
+ {
+     VirtIOGPU *g = VIRTIO_GPU(b);
+ 
++    /*
++     * The UI is done with a draw: flushes up to here are on screen (or were
++     * replaced before they got there).  The flush that just triggered a
++     * synchronous update is not on the fence queue yet, so this cannot
++     * signal it early.
++     */
++    virtio_gpu_virgl_frame_drawn(g);
+     virtio_gpu_process_cmdq(g);
+ }
+ 
+@@ -79,6 +86,7 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+@@ -190,6 +198,7 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+             timer_free(gl->print_stats);
+         }
+         timer_free(gl->fence_poll);
++        g_clear_pointer(&gl->draw_fence_timeout, timer_free);
+         virgl_renderer_cleanup(NULL);
+     }
+ 
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index 1312a67d70..e2d3117b59 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1087,6 +1087,7 @@ static void virtio_gpu_rutabaga_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index e14a0cc574..54075f1d02 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -559,13 +559,65 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
+                                    rf.r.width, rf.r.height, rf.r.x, rf.r.y);
+ 
+     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+-        if (g->parent_obj.scanout[i].resource_id != rf.resource_id) {
++        struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[i];
++
++        if (scanout->resource_id != rf.resource_id) {
+             continue;
+         }
+         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
++
++        /*
++         * A UI that draws the guest's dma-buf later, at its own refresh
++         * (GTK), leaves the draw pending.  Then let a fence on the flush
++         * signal once the frame is drawn, so that the guest can pace
++         * itself to the UI: the fence is its vblank.  UIs that draw right
++         * away leave nothing pending, and the fence signals as usual.
++         */
++        if ((cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE) &&
++            !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
++            scanout->dmabuf &&
++            qemu_console_gl_draw_pending(scanout->con)) {
++            cmd->fence_on_draw = true;
++        }
+     }
+ }
+ 
++/* How long a UI may take to draw a frame before its fence signals anyway */
++#define DRAW_FENCE_TIMEOUT_MS 100
++
++/*
++ * The UI drew the scanouts (or gave up on a frame): signal the fences of
++ * the flushes before.
++ */
++void virtio_gpu_virgl_frame_drawn(VirtIOGPU *g)
++{
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++    struct virtio_gpu_ctrl_command *cmd, *tmp;
++
++    QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++        if (!cmd->fence_on_draw) {
++            continue;
++        }
++        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
++        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
++        QTAILQ_REMOVE(&g->fenceq, cmd, next);
++        g_free(cmd);
++        g->inflight--;
++        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++            trace_virtio_gpu_dec_inflight_fences(g->inflight);
++        }
++    }
++    if (gl->draw_fence_timeout) {
++        timer_del(gl->draw_fence_timeout);
++    }
++}
++
++static void virtio_gpu_virgl_draw_fence_timeout(void *opaque)
++{
++    trace_virtio_gpu_draw_fence_timeout();
++    virtio_gpu_virgl_frame_drawn(opaque);
++}
++
+ static void virgl_cmd_set_scanout(VirtIOGPU *g,
+                                   struct virtio_gpu_ctrl_command *cmd)
+ {
+@@ -1164,6 +1216,15 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+     }
+ 
+     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
++    if (cmd->fence_on_draw) {
++        VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++
++        /* left on the fence queue for virtio_gpu_virgl_frame_drawn() */
++        timer_mod(gl->draw_fence_timeout,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                  DRAW_FENCE_TIMEOUT_MS);
++        return;
++    }
+ #if VIRGL_VERSION_MAJOR >= 1
+     if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
+         const uint32_t flags = VIRGL_RENDERER_FENCE_FLAG_MERGEABLE;
+@@ -1198,6 +1259,9 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
+     struct virtio_gpu_ctrl_command *cmd, *tmp;
+ 
+     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++        if (cmd->fence_on_draw) {
++            continue;
++        }
+         /*
+          * the guest can end up emitting fences out of order
+          * so we should check all fenced cmds not just the first one.
+@@ -1286,6 +1350,10 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+             if (cmd->cmd_hdr.fence_id > f->fence_id) {
+                 continue;
+             }
++            if (cmd->fence_on_draw) {
++                /* left for virtio_gpu_virgl_frame_drawn() */
++                continue;
++            }
+             if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
+                 if (cmd->cmd_hdr.ring_idx != f->ring_idx) {
+                     continue;
+@@ -1472,6 +1540,7 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
+     g_clear_pointer(&gl->async_fence_bh, qemu_bh_delete);
+     g_clear_pointer(&gl->print_stats, timer_free);
+     g_clear_pointer(&gl->fence_poll, timer_free);
++    g_clear_pointer(&gl->draw_fence_timeout, timer_free);
+ 
+     return true;
+ }
+@@ -1532,6 +1601,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+ 
+     gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                   virtio_gpu_fence_poll, g);
++    gl->draw_fence_timeout = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                          virtio_gpu_virgl_draw_fence_timeout,
++                                          g);
+ 
+     if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+         gl->print_stats = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index 4438057b83..0e45882097 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -1334,6 +1334,7 @@ static void virtio_gpu_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         cmd->vq = vq;
+         cmd->error = 0;
+         cmd->finished = false;
++        cmd->fence_on_draw = false;
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 08ccfb366e..d0854c7b37 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -155,6 +155,12 @@ struct virtio_gpu_ctrl_command {
+     struct virtio_gpu_ctrl_hdr cmd_hdr;
+     uint32_t error;
+     bool finished;
++    /*
++     * A fenced RESOURCE_FLUSH whose fence signals once the UI has drawn the
++     * frame, rather than when the renderer is done (see
++     * virtio_gpu_virgl_frame_drawn()).
++     */
++    bool fence_on_draw;
+     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
+ };
+ 
+@@ -267,6 +273,9 @@ struct VirtIOGPUGL {
+     QEMUBH *async_fence_bh;
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+ 
++    /* Signals fence_on_draw fences of frames the UI does not draw. */
++    QEMUTimer *draw_fence_timeout;
++
+     MemoryRegion hostmem_background;
+     void *hostmem_mmap;
+ };
+@@ -415,6 +424,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+                                   struct virtio_gpu_ctrl_command *cmd);
+ void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
+ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
++void virtio_gpu_virgl_frame_drawn(VirtIOGPU *g);
+ GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
+ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
+ void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 3634956949..377b28f6c0 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -371,6 +371,12 @@ QEMUCursor *qemu_console_get_cursor(QemuConsole *con);
+ bool qemu_console_is_graphic(QemuConsole *con);
+ bool qemu_console_is_fixedsize(QemuConsole *con);
+ bool qemu_console_is_gl_blocked(QemuConsole *con);
++/*
++ * A UI that draws the scanout's dma-buf later, at its own refresh, says
++ * whether a draw is pending (the hw_gl_block() of the draw follows).
++ */
++void qemu_console_set_gl_draw_pending(QemuConsole *con, bool pending);
++bool qemu_console_gl_draw_pending(QemuConsole *con);
+ char *qemu_console_get_label(QemuConsole *con);
+ int qemu_console_get_index(QemuConsole *con);
+ uint32_t qemu_console_get_head(QemuConsole *con);
+diff --git a/include/ui/gtk.h b/include/ui/gtk.h
+index 6b62e97588..b8074ba841 100644
+--- a/include/ui/gtk.h
++++ b/include/ui/gtk.h
+@@ -59,7 +59,7 @@ typedef struct VirtualGfxConsole {
+     bool scanout_mode;
+     bool has_dmabuf;
+     int gl_fence_fd;
+-    bool draw_submitted;
++    bool draw_submitted; /* set with gd_set_draw_submitted() */
+ #endif
+ } VirtualGfxConsole;
+ 
+@@ -239,4 +239,12 @@ void gd_clipboard_cleanup(GtkDisplayState *gd);
+ 
+ void gd_update_scale(VirtualConsole *vc, int ww, int wh, int fbw, int fbh);
+ 
++#if defined(CONFIG_OPENGL)
++static inline void gd_set_draw_submitted(VirtualConsole *vc, bool submitted)
++{
++    vc->gfx.draw_submitted = submitted;
++    qemu_console_set_gl_draw_pending(vc->gfx.dcl.con, submitted);
++}
++#endif
++
+ #endif /* UI_GTK_H */
+diff --git a/ui/console-priv.h b/ui/console-priv.h
+index 4f731b4f9c..68eef3a7ce 100644
+--- a/ui/console-priv.h
++++ b/ui/console-priv.h
+@@ -18,6 +18,8 @@ struct QemuConsole {
+     DisplayScanout scanout;
+     DisplayGLCtx *gl;
+     int gl_block;
++    /* the UI will draw the scanout dma-buf later */
++    bool gl_draw_pending;
+     QEMUTimer *gl_unblock_timer;
+     int window_id;
+     QemuUIInfo ui_info;
+diff --git a/ui/console.c b/ui/console.c
+index c995abc5d1..e93f3ef535 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -1302,6 +1302,17 @@ bool qemu_console_is_gl_blocked(QemuConsole *con)
+     return con->gl_block;
+ }
+ 
++void qemu_console_set_gl_draw_pending(QemuConsole *con, bool pending)
++{
++    assert(con != NULL);
++    con->gl_draw_pending = pending;
++}
++
++bool qemu_console_gl_draw_pending(QemuConsole *con)
++{
++    return con && con->gl_draw_pending;
++}
++
+ char *qemu_console_get_label(QemuConsole *con)
+ {
+     char *label = QEMU_CONSOLE_GET_CLASS(con)->get_label(con);
+diff --git a/ui/gtk-egl.c b/ui/gtk-egl.c
+index 0eec06826b..7d71e644ce 100644
+--- a/ui/gtk-egl.c
++++ b/ui/gtk-egl.c
+@@ -89,7 +89,7 @@ void gd_egl_draw(VirtualConsole *vc)
+             if (!vc->gfx.draw_submitted) {
+                 return;
+             } else {
+-                vc->gfx.draw_submitted = false;
++                gd_set_draw_submitted(vc, false);
+             }
+             qemu_console_hw_gl_block(vc->gfx.dcl.con, true);
+         }
+@@ -286,7 +286,7 @@ void gd_egl_scanout_dmabuf(DisplayChangeListener *dcl,
+ 
+     if (qemu_dmabuf_get_allow_fences(dmabuf)) {
+         vc->gfx.guest_fb.dmabuf = dmabuf;
+-        vc->gfx.draw_submitted = false;
++        gd_set_draw_submitted(vc, false);
+     }
+ #endif
+ }
+@@ -404,7 +404,7 @@ void gd_egl_flush(DisplayChangeListener *dcl,
+     GtkWidget *area = vc->gfx.drawing_area;
+ 
+     if (vc->gfx.guest_fb.dmabuf && !vc->gfx.draw_submitted) {
+-        vc->gfx.draw_submitted = true;
++        gd_set_draw_submitted(vc, true);
+         gtk_egl_set_scanout_mode(vc, true);
+     }
+ 
+diff --git a/ui/gtk-gl-area.c b/ui/gtk-gl-area.c
+index effd88f287..2ba5c9fa57 100644
+--- a/ui/gtk-gl-area.c
++++ b/ui/gtk-gl-area.c
+@@ -85,7 +85,7 @@ void gd_gl_area_draw(VirtualConsole *vc)
+             if (!vc->gfx.draw_submitted) {
+                 return;
+             } else {
+-                vc->gfx.draw_submitted = false;
++                gd_set_draw_submitted(vc, false);
+             }
+             qemu_console_hw_gl_block(vc->gfx.dcl.con, true);
+         }
+@@ -320,7 +320,7 @@ void gd_gl_area_scanout_flush(DisplayChangeListener *dcl,
+     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+ 
+     if (vc->gfx.guest_fb.dmabuf && !vc->gfx.draw_submitted) {
+-        vc->gfx.draw_submitted = true;
++        gd_set_draw_submitted(vc, true);
+         gtk_gl_area_set_scanout_mode(vc, true);
+     }
+     gtk_gl_area_queue_render(GTK_GL_AREA(vc->gfx.drawing_area));
+@@ -355,7 +355,7 @@ void gd_gl_area_scanout_dmabuf(DisplayChangeListener *dcl,
+ 
+     if (qemu_dmabuf_get_allow_fences(dmabuf)) {
+         vc->gfx.guest_fb.dmabuf = dmabuf;
+-        vc->gfx.draw_submitted = false;
++        gd_set_draw_submitted(vc, false);
+     }
+ #endif
+ }
+diff --git a/ui/gtk.c b/ui/gtk.c
+index 8d312d6a4b..8a98c2a4dc 100644
+--- a/ui/gtk.c
++++ b/ui/gtk.c
+@@ -595,7 +595,7 @@ void gd_release_dmabuf(VirtualConsole *vc, QemuDmaBuf *dmabuf)
+     egl_dmabuf_release_texture(dmabuf);
+     if (vc->gfx.guest_fb.dmabuf == dmabuf) {
+         vc->gfx.guest_fb.dmabuf = NULL;
+-        vc->gfx.draw_submitted = false;
++        gd_set_draw_submitted(vc, false);
+     }
+ }
+ 

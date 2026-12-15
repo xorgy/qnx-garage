@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:36:52 -0500
+Subject: [PATCH] vulkan/wsi: make command pools only for the queues of the
+ device
+
+Swapchains that blit made a command pool for every queue family of the
+physical device that can, but vkCreateCommandPool takes only families
+that the device was created with.  Venus passes these calls on to
+whichever driver the host has.  Presents come from queues of the device,
+so the other pools were of no use.
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 6863d3eaaab..bcd2bd9a792 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -570,6 +570,15 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+             */
+             if (!(effective_queues & BITFIELD64_BIT(queue_family_index)))
+                continue;
++
++            /* A command pool can only be of a queue family that the device was
++             * created with, and presents come from those only.
++             */
++            bool has_queue = false;
++            vk_foreach_queue(queue, device)
++               has_queue |= queue->queue_family_index == queue_family_index;
++            if (!has_queue)
++               continue;
+          }
+ 
+          const VkCommandPoolCreateInfo cmd_pool_info = {

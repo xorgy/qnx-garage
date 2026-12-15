@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 11:54:45 -0500
+Subject: [PATCH] virtio-gpu: offer VIRTIO_GPU_F_BLOB_ALIGNMENT
+
+Blob resources are mapped into the host visible region in host pages,
+so their sizes and offsets there must be multiples of the host's page
+size, which can be larger than the guest's: 16 KiB on Apple silicon, 64
+KiB on some Arm servers.  Guests cannot know it, and over-aligning is no
+better (virglrenderer refuses to export a dma-buf smaller than the
+blob).  Offer it with VIRTIO_GPU_F_BLOB_ALIGNMENT when blobs are
+enabled, unless blob_alignment=off (and for 11.1 and older machines).
+
+diff --git a/docs/system/devices/virtio/virtio-gpu.rst b/docs/system/devices/virtio/virtio-gpu.rst
+index d05f8cb8e3..b38f5848a1 100644
+--- a/docs/system/devices/virtio/virtio-gpu.rst
++++ b/docs/system/devices/virtio/virtio-gpu.rst
+@@ -234,3 +234,16 @@ Surfaceless is the default if ``wsi`` is not specified.
+   * - Vulkan+Wayland pass-through
+     - Linux 5.16+
+     - 24.3.0+
++
++Device properties
++-----------------
++
++Besides those of the backends above, virtio-gpu devices take the
++following properties:
++
++ * ``blob_alignment`` (default ``on``): with ``blob=on``, offer
++   ``VIRTIO_GPU_F_BLOB_ALIGNMENT`` with the host's page size, to which
++   blob resources mapped into the host visible memory region are
++   aligned.  Host pages can be larger than the guest's (16 KiB on Apple
++   silicon, 64 KiB on some Arm servers), and the guest cannot know their
++   size otherwise.
+diff --git a/hw/core/machine.c b/hw/core/machine.c
+index ed9bf8f500..049cdb20ec 100644
+--- a/hw/core/machine.c
++++ b/hw/core/machine.c
+@@ -46,6 +46,7 @@ GlobalProperty hw_compat_11_1[] = {
+     { "pci-ehci-usb", "x-migrate-fetch-addr-64bit", "off" },
+     { "pcie-root-port", "speed", "16" },
+     { "virtio-blk-device", "fua", "off" },
++    { "virtio-gpu-device", "blob_alignment", "off" },
+ };
+ const size_t hw_compat_11_1_len = G_N_ELEMENTS(hw_compat_11_1);
+ 
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaae10..0ba4e3930e 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -233,6 +233,16 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+     }
+ 
+     g->virtio_config.num_scanouts = cpu_to_le32(g->conf.max_outputs);
++    if (virtio_gpu_blob_enabled(g->conf) &&
++        virtio_gpu_blob_alignment_enabled(g->conf)) {
++        /*
++         * Blobs are mapped into the host visible region in host pages, so
++         * their sizes and offsets there must be multiples of those, which
++         * can be larger than the guest's (16 KiB on Apple silicon).
++         */
++        g->virtio_config.blob_alignment =
++            cpu_to_le32(qemu_real_host_page_size());
++    }
+     virtio_init(VIRTIO_DEVICE(g), VIRTIO_ID_GPU,
+                 sizeof(struct virtio_gpu_config));
+ 
+@@ -269,6 +279,9 @@ virtio_gpu_base_get_features(VirtIODevice *vdev, uint64_t features,
+     }
+     if (virtio_gpu_blob_enabled(g->conf)) {
+         features |= (1 << VIRTIO_GPU_F_RESOURCE_BLOB);
++        if (virtio_gpu_blob_alignment_enabled(g->conf)) {
++            features |= (1 << VIRTIO_GPU_F_BLOB_ALIGNMENT);
++        }
+     }
+     if (virtio_gpu_context_init_enabled(g->conf)) {
+         features |= (1 << VIRTIO_GPU_F_CONTEXT_INIT);
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index 5d43ffb991..4438057b83 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -1963,6 +1963,8 @@ static const Property virtio_gpu_properties[] = {
+     DEFINE_PROP_BIT("blob", VirtIOGPU, parent_obj.conf.flags,
+                     VIRTIO_GPU_FLAG_BLOB_ENABLED, false),
+     DEFINE_PROP_SIZE("hostmem", VirtIOGPU, parent_obj.conf.hostmem, 0),
++    DEFINE_PROP_BIT("blob_alignment", VirtIOGPU, parent_obj.conf.flags,
++                    VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED, true),
+     DEFINE_PROP_UINT8("x-scanout-vmstate-version", VirtIOGPU, scanout_vmstate_version, 2),
+ };
+ 
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 631dfc63a4..08ccfb366e 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -112,6 +112,7 @@ enum virtio_gpu_base_conf_flags {
+     VIRTIO_GPU_FLAG_VENUS_ENABLED,
+     VIRTIO_GPU_FLAG_RESOURCE_UUID_ENABLED,
+     VIRTIO_GPU_FLAG_DRM_ENABLED,
++    VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED,
+ };
+ 
+ #define virtio_gpu_virgl_enabled(_cfg) \
+@@ -136,6 +137,8 @@ enum virtio_gpu_base_conf_flags {
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_VENUS_ENABLED))
+ #define virtio_gpu_drm_enabled(_cfg) \
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_DRM_ENABLED))
++#define virtio_gpu_blob_alignment_enabled(_cfg) \
++    (_cfg.flags & (1 << VIRTIO_GPU_FLAG_BLOB_ALIGNMENT_ENABLED))
+ 
+ struct virtio_gpu_base_conf {
+     uint32_t max_outputs;

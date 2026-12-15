@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 14:28:34 -0500
+Subject: [PATCH] virtio-gpu: show blobs of any layout, and keep their dma-bufs
+
+With VIRTIO_GPU_F_QEMU_SCANOUT_FORMATS, VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER
+says that a blob's layout is that of a DRM format modifier, rather than
+linear (which is all SET_SCANOUT_BLOB can describe), so that a guest can
+render straight into a tiled image the host scans out as it is.  The
+scanout dma-buf carries the modifier, and the offset of the plane in the
+blob, which it lost: the framebuffer's offset includes the scanout
+rectangle's origin, which the dma-buf gives apart.
+
+The dma-buf of a blob scanout was made anew at every SET_SCANOUT_BLOB and
+freed when the next replaced it, so a guest flipping between its buffers
+had the UI import a new dma-buf every frame (and a compositor behind it
+wrap it again).  The resource now keeps its dma-buf until the framebuffer
+changes or it goes, and scanouts borrow it.
+
+diff --git a/docs/system/devices/virtio/virtio-gpu.rst b/docs/system/devices/virtio/virtio-gpu.rst
+index 5dbce056d6..9ed51210f3 100644
+--- a/docs/system/devices/virtio/virtio-gpu.rst
++++ b/docs/system/devices/virtio/virtio-gpu.rst
+@@ -276,3 +276,9 @@ specification:
+    All fields are little-endian.
+  * The list changes with the window, for example when it goes full
+    screen; the device then sends a ``VIRTIO_GPU_EVENT_DISPLAY`` event.
++ * ``VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER`` (``0x01fe``) says that the
++   layout of a blob resource is that of a DRM format modifier rather
++   than linear, which is all ``VIRTIO_GPU_CMD_SET_SCANOUT_BLOB`` can
++   describe: it takes a 32-bit resource ID, 32 bits of padding, and the
++   64-bit modifier, after the control header.  The modifier applies to
++   the resource's later scanouts.
+diff --git a/hw/display/virtio-gpu-udmabuf-stubs.c b/hw/display/virtio-gpu-udmabuf-stubs.c
+index 1a9dfbdec1..7f94e67f11 100644
+--- a/hw/display/virtio-gpu-udmabuf-stubs.c
++++ b/hw/display/virtio-gpu-udmabuf-stubs.c
+@@ -13,6 +13,10 @@ bool virtio_gpu_init_udmabuf(struct virtio_gpu_simple_resource *res)
+     return false;
+ }
+ 
++void virtio_gpu_release_resource_dmabuf(struct virtio_gpu_simple_resource *res)
++{
++}
++
+ void virtio_gpu_fini_udmabuf(struct virtio_gpu_simple_resource *res)
+ {
+     /* nothing (stub) */
+diff --git a/hw/display/virtio-gpu-udmabuf.c b/hw/display/virtio-gpu-udmabuf.c
+index 6d2bc8d977..622110721e 100644
+--- a/hw/display/virtio-gpu-udmabuf.c
++++ b/hw/display/virtio-gpu-udmabuf.c
+@@ -84,6 +84,7 @@ static void virtio_gpu_remap_udmabuf(struct virtio_gpu_simple_resource *res)
+ 
+ void virtio_gpu_fini_udmabuf(struct virtio_gpu_simple_resource *res)
+ {
++    virtio_gpu_release_resource_dmabuf(res);
+     if (res->remapped) {
+         munmap(res->remapped, res->blob_size);
+         res->remapped = NULL;
+@@ -165,7 +166,14 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+                          struct virtio_gpu_framebuffer *fb,
+                          struct virtio_gpu_rect *r)
+ {
+-    uint32_t offset = 0;
++    /*
++     * The dma-buf is the whole framebuffer, with the scanout's rectangle
++     * (r) of it to show: fb->offset is where the rectangle starts (for the
++     * framebuffer's own users), so its origin comes off here, or it counts
++     * twice and the rectangle runs past the end.
++     */
++    uint32_t offset = fb->offset - r->y * fb->stride -
++                      r->x * (PIXMAN_FORMAT_BPP(fb->format) / 8);
+     int fd;
+ 
+     if (res->dmabuf_fd < 0) {
+@@ -181,8 +189,44 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+                            &offset, &fb->stride,
+                            r->x, r->y, fb->width, fb->height,
+                            qemu_pixman_to_drm_format(fb->format),
+-                           DRM_FORMAT_MOD_INVALID, &fd,
+-                           1, true, false);
++                           res->has_modifier ? res->modifier
++                                             : DRM_FORMAT_MOD_INVALID,
++                           &fd, 1, true, false);
++}
++
++static bool
++virtio_gpu_dmabuf_matches(struct virtio_gpu_simple_resource *res,
++                          QemuConsole *con,
++                          struct virtio_gpu_framebuffer *fb,
++                          struct virtio_gpu_rect *r)
++{
++    uint64_t modifier = res->has_modifier ? res->modifier
++                                          : DRM_FORMAT_MOD_INVALID;
++
++    return res->dmabuf && res->dmabuf_con == con &&
++           res->dmabuf_modifier == modifier &&
++           res->dmabuf_fb.format == fb->format &&
++           res->dmabuf_fb.width == fb->width &&
++           res->dmabuf_fb.height == fb->height &&
++           res->dmabuf_fb.stride == fb->stride &&
++           res->dmabuf_fb.offset == fb->offset &&
++           res->dmabuf_rect.x == r->x && res->dmabuf_rect.y == r->y &&
++           res->dmabuf_rect.width == r->width &&
++           res->dmabuf_rect.height == r->height;
++}
++
++/* Frees the resource's dma-buf; no scanout may show it any more. */
++void virtio_gpu_release_resource_dmabuf(struct virtio_gpu_simple_resource *res)
++{
++    if (!res->dmabuf) {
++        return;
++    }
++    if (res->dmabuf_con) {
++        qemu_console_gl_release_dmabuf(res->dmabuf_con, res->dmabuf);
++    }
++    qemu_dmabuf_free(res->dmabuf);
++    res->dmabuf = NULL;
++    res->dmabuf_con = NULL;
+ }
+ 
+ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+@@ -192,26 +236,39 @@ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+                              struct virtio_gpu_rect *r)
+ {
+     struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
+-    QemuDmaBuf *new_primary, *old_primary;
+-    uint32_t width, height;
+-
+-    new_primary = virtio_gpu_create_dmabuf(res, fb, r);
+-    if (!new_primary) {
+-        return -EINVAL;
+-    }
+-
+-    old_primary = scanout->dmabuf;
+ 
+-    width = qemu_dmabuf_get_width(new_primary);
+-    height = qemu_dmabuf_get_height(new_primary);
+-    scanout->dmabuf = new_primary;
+-    qemu_console_resize(scanout->con, width, height);
+-    qemu_console_gl_scanout_dmabuf(scanout->con, new_primary);
++    /*
++     * The resource keeps its dma-buf for as long as the framebuffer stays
++     * the same, so that flipping between a guest's buffers shows the UI the
++     * same few dma-bufs, which it can keep imported.
++     */
++    if (!virtio_gpu_dmabuf_matches(res, scanout->con, fb, r)) {
++        QemuDmaBuf *dmabuf = virtio_gpu_create_dmabuf(res, fb, r);
+ 
+-    if (old_primary) {
+-        qemu_console_gl_release_dmabuf(scanout->con, old_primary);
+-        qemu_dmabuf_free(old_primary);
++        if (!dmabuf) {
++            return -EINVAL;
++        }
++        for (int i = 0; i < g->parent_obj.conf.max_outputs; i++) {
++            if (res->dmabuf &&
++                g->parent_obj.scanout[i].dmabuf == res->dmabuf) {
++                g->parent_obj.scanout[i].dmabuf = NULL;
++            }
++        }
++        virtio_gpu_release_resource_dmabuf(res);
++        res->dmabuf = dmabuf;
++        res->dmabuf_con = scanout->con;
++        res->dmabuf_fb = *fb;
++        res->dmabuf_rect = *r;
++        res->dmabuf_modifier = res->has_modifier ? res->modifier
++                                                 : DRM_FORMAT_MOD_INVALID;
++    }
++    if (scanout->dmabuf == res->dmabuf) {
++        return 0;
+     }
+ 
++    scanout->dmabuf = res->dmabuf;
++    qemu_console_resize(scanout->con, qemu_dmabuf_get_width(res->dmabuf),
++                        qemu_dmabuf_get_height(res->dmabuf));
++    qemu_console_gl_scanout_dmabuf(scanout->con, res->dmabuf);
+     return 0;
+ }
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 4723e458e8..5ea5fb92b5 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -446,6 +446,7 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
+ #endif
+ 
+     virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
++    virtio_gpu_release_resource_dmabuf(&res->base);
+ 
+     virgl_renderer_force_ctx_0();
+     virgl_renderer_resource_detach_iov(res->base.resource_id,
+@@ -1184,6 +1185,9 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+     case VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS:
+         virtio_gpu_qemu_get_scanout_formats(g, cmd);
+         break;
++    case VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER:
++        virtio_gpu_qemu_resource_modifier(g, cmd);
++        break;
+ #if VIRGL_VERSION_MAJOR >= 1
+     case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
+         virgl_cmd_resource_create_blob(g, cmd);
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index e23f0d267e..dbcd1251a5 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -261,6 +261,26 @@ void virtio_gpu_get_edid(VirtIOGPU *g,
+     virtio_gpu_ctrl_response(g, cmd, &edid.hdr, sizeof(edid));
+ }
+ 
++void virtio_gpu_qemu_resource_modifier(VirtIOGPU *g,
++                                       struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_cmd_qemu_resource_modifier rm;
++    struct virtio_gpu_simple_resource *res;
++
++    VIRTIO_GPU_FILL_CMD(rm);
++    virtio_gpu_bswap_32(&rm, offsetof(typeof(rm), modifier));
++    rm.modifier = le64_to_cpu(rm.modifier);
++    res = virtio_gpu_find_resource(g, rm.resource_id);
++    if (!virtio_gpu_scanout_formats_enabled(VIRTIO_GPU_BASE(g)->conf) ||
++        !res) {
++        cmd->error = res ? VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
++                         : VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++        return;
++    }
++    res->has_modifier = true;
++    res->modifier = rm.modifier;
++}
++
+ void virtio_gpu_qemu_get_scanout_formats(VirtIOGPU *g,
+                                          struct virtio_gpu_ctrl_command *cmd)
+ {
+@@ -475,14 +495,9 @@ static void virtio_gpu_resource_create_blob(VirtIOGPU *g,
+ void virtio_gpu_release_scanout_dmabuf(VirtIOGPU *g, int scanout_id)
+ {
+     struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
+-    g_autoptr(QemuDmaBuf) dmabuf = scanout->dmabuf;
+-
+-    if (!dmabuf) {
+-        return;
+-    }
+ 
++    /* borrowed: its resource keeps it (virtio_gpu_update_dmabuf()) */
+     scanout->dmabuf = NULL;
+-    qemu_console_gl_release_dmabuf(scanout->con, dmabuf);
+ }
+ 
+ void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id)
+@@ -1223,6 +1238,9 @@ void virtio_gpu_simple_process_cmd(VirtIOGPU *g,
+     case VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS:
+         virtio_gpu_qemu_get_scanout_formats(g, cmd);
+         break;
++    case VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER:
++        virtio_gpu_qemu_resource_modifier(g, cmd);
++        break;
+     case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
+         virtio_gpu_resource_create_2d(g, cmd);
+         break;
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 724a09c62a..2165bf80b1 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -43,6 +43,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(VhostUserGPU, VHOST_USER_GPU)
+ #define TYPE_VIRTIO_GPU_RUTABAGA "virtio-gpu-rutabaga-device"
+ OBJECT_DECLARE_SIMPLE_TYPE(VirtIOGPURutabaga, VIRTIO_GPU_RUTABAGA)
+ 
++struct virtio_gpu_framebuffer {
++    pixman_format_code_t format;
++    uint32_t width, height;
++    uint32_t stride;
++    uint32_t offset;
++};
++
+ struct virtio_gpu_simple_resource {
+     uint32_t resource_id;
+     uint32_t width;
+@@ -60,6 +67,21 @@ struct virtio_gpu_simple_resource {
+     int dmabuf_fd;
+     uint8_t *remapped;
+ 
++    /* the layout of a blob that isn't linear (QEMU_RESOURCE_MODIFIER) */
++    bool has_modifier;
++    uint64_t modifier;
++
++    /*
++     * The dma-buf of the blob as a scanout last showed it: scanouts borrow
++     * it, so that the UI sees the same one each time the resource is shown
++     * (and need not import it again), until the framebuffer changes.
++     */
++    QemuDmaBuf *dmabuf;
++    QemuConsole *dmabuf_con;
++    struct virtio_gpu_framebuffer dmabuf_fb;
++    struct virtio_gpu_rect dmabuf_rect;
++    uint64_t dmabuf_modifier;
++
+     QTAILQ_ENTRY(virtio_gpu_simple_resource) next;
+ };
+ 
+@@ -74,13 +96,6 @@ virtio_gpu_simple_resource_new(uint32_t resource_id, uint32_t width,
+ struct virtio_gpu_simple_resource *
+ virtio_gpu_simple_resource_new_blob(uint32_t resource_id, uint64_t blob_size);
+ 
+-struct virtio_gpu_framebuffer {
+-    pixman_format_code_t format;
+-    uint32_t width, height;
+-    uint32_t stride;
+-    uint32_t offset;
+-};
+-
+ struct virtio_gpu_scanout {
+     QemuConsole *con;
+     DisplaySurface *ds;
+@@ -160,6 +175,16 @@ enum virtio_gpu_base_conf_flags {
+ #define VIRTIO_GPU_CMD_QEMU_GET_SCANOUT_FORMATS 0x01ff
+ #define VIRTIO_GPU_RESP_OK_QEMU_SCANOUT_FORMATS 0x11ff
+ 
++/* Says that a blob resource's layout is that of a DRM format modifier. */
++#define VIRTIO_GPU_CMD_QEMU_RESOURCE_MODIFIER 0x01fe
++
++struct virtio_gpu_cmd_qemu_resource_modifier {
++    struct virtio_gpu_ctrl_hdr hdr;
++    uint32_t resource_id;
++    uint32_t padding;
++    uint64_t modifier;
++};
++
+ struct virtio_gpu_cmd_qemu_get_scanout_formats {
+     struct virtio_gpu_ctrl_hdr hdr;
+     uint32_t scanout;
+@@ -406,6 +431,8 @@ void virtio_gpu_get_edid(VirtIOGPU *g,
+                          struct virtio_gpu_ctrl_command *cmd);
+ void virtio_gpu_qemu_get_scanout_formats(VirtIOGPU *g,
+                                          struct virtio_gpu_ctrl_command *cmd);
++void virtio_gpu_qemu_resource_modifier(VirtIOGPU *g,
++                                       struct virtio_gpu_ctrl_command *cmd);
+ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
+                                   uint32_t nr_entries, uint32_t offset,
+                                   struct virtio_gpu_ctrl_command *cmd,
+@@ -449,6 +476,7 @@ bool virtio_gpu_scanout_blob_to_fb(struct virtio_gpu_framebuffer *fb,
+ bool virtio_gpu_have_udmabuf(void);
+ bool virtio_gpu_init_udmabuf(struct virtio_gpu_simple_resource *res);
+ void virtio_gpu_fini_udmabuf(struct virtio_gpu_simple_resource *res);
++void virtio_gpu_release_resource_dmabuf(struct virtio_gpu_simple_resource *res);
+ int virtio_gpu_update_dmabuf(VirtIOGPU *g,
+                              uint32_t scanout_id,
+                              struct virtio_gpu_simple_resource *res,

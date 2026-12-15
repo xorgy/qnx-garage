@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:35:47 -0500
+Subject: [PATCH] vulkan/wsi: fix a race of swapchain destructions on QNX
+ displays
+
+A swapchain leaves the buffers the display shows to a newer one.  It
+looked for that one, dropped the lock, and used it later, when another
+thread could have destroyed it.  Look for it again under the lock that
+protects it; without one, the buffers go to the pool.
+
+Also bound the counts of modes and formats that the device reports, which
+index arrays.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+index 73e89c61f48..4d67efedd87 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_display.c
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -206,6 +206,8 @@ wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
+       const struct virtgpu_qnx_display *d = &info.displays[i];
+ 
+       connector->info = *d;
++      connector->info.mode_count =
++         MIN2(d->mode_count, VIRTGPU_QNX_MAX_MODES);
+       connector->connected = d->flags & VIRTGPU_QNX_DISPLAY_ENABLED;
+       connector->scanout_formats = (struct virtgpu_qnx_scanout_formats){
+          .scanout = i,
+@@ -215,13 +217,15 @@ wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
+                        &connector->scanout_formats,
+                        sizeof(connector->scanout_formats)))
+          connector->scanout_formats.count = 0;
++      connector->scanout_formats.count = MIN2(connector->scanout_formats.count,
++                                              VIRTGPU_QNX_MAX_SCANOUT_FORMATS);
+       if (d->name[0])
+          snprintf(connector->name, sizeof(connector->name), "%s %s (virtio-gpu %u)",
+                   d->make, d->name, i);
+       else
+          snprintf(connector->name, sizeof(connector->name), "virtio-gpu %u", i);
+ 
+-      for (uint32_t m = 0; m < d->mode_count; m++) {
++      for (uint32_t m = 0; m < connector->info.mode_count; m++) {
+          if (!connector_add_mode(connector, d->modes[m].width, d->modes[m].height,
+                                  d->modes[m].refresh_mhz, false))
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -1421,6 +1425,20 @@ wsi_qnx_present_thread(void *data)
+    return 0;
+ }
+ 
++/* Another swapchain of the device on the same display, or NULL.  Must hold
++ * wsi->mutex, and keep it while using the swapchain.
++ */
++static struct wsi_qnx_swapchain *
++wsi_qnx_successor_locked(const struct wsi_qnx_swapchain *chain)
++{
++   list_for_each_entry(struct wsi_qnx_swapchain, other,
++                       &chain->connector->chains, link) {
++      if (other != chain && other->base.device == chain->base.device)
++         return other;
++   }
++   return NULL;
++}
++
+ static VkResult
+ wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+                           const VkAllocationCallbacks *pAllocator)
+@@ -1476,14 +1494,8 @@ wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ 
+    mtx_lock(&wsi->mutex);
+    list_del(&chain->link);
+-   struct wsi_qnx_swapchain *successor = NULL;
+-   list_for_each_entry(struct wsi_qnx_swapchain, other, &connector->chains, link) {
+-      if (other->base.device == chain->base.device) {
+-         successor = other;
+-         break;
+-      }
+-   }
+-   if (!successor && any_displayed) {
++   const bool succeeded = wsi_qnx_successor_locked(chain) != NULL;
++   if (!succeeded && any_displayed) {
+       for (uint32_t i = 0; i < chain->base.image_count; i++) {
+          if (wsi_qnx_scanout_memory(&chain->images[i].base) == connector->shown)
+             connector->shown = VK_NULL_HANDLE;
+@@ -1494,7 +1506,7 @@ wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_qnx_image *image = &chain->images[i];
+       const bool displayed = image->state == WSI_QNX_IMAGE_DISPLAYED;
+-      if (displayed && !successor)
++      if (displayed && !succeeded)
+          continue; /* closed below */
+       if (!displayed && chain->native)
+          continue; /* destroyed below: its memory serves no other image */
+@@ -1524,9 +1536,11 @@ wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+       list_addtail(&b->link, displayed ? &kept : &idle);
+    }
+ 
++   /* (The successor may have gone meanwhile, destroyed by another thread.) */
+    mtx_lock(&wsi->mutex);
++   struct wsi_qnx_swapchain *successor = wsi_qnx_successor_locked(chain);
++   list_splicetail(&kept, &chain->retired);
+    if (successor) {
+-      list_splicetail(&kept, &successor->retired);
+       list_splicetail(&chain->retired, &successor->retired);
+       list_inithead(&chain->retired);
+    }

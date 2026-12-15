@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:38 -0500
+Subject: [PATCH] venus/qnx: handle signals during devctls
+
+A signal that the calling thread handles ends a devctl with EINTR, before
+or after the resource manager received it.  The renderer took that for a
+failure: an execbuffer lost the device, and a blob or sync leaked or was
+not made.  As a command cannot be repeated safely without knowing which
+it was, block signals until it returns.
+
+Waits can be repeated, and let signals in, but each signal started the
+timeout over, so that signals coming more often than the timeout kept a
+wait from ever ending.  Wait for the rest of the timeout instead.  Also
+take timeouts past what the clock counts for forever, which is what they
+mean, rather than leave the resource manager to add them to its clock.
+
+diff --git a/src/virtio/vulkan/vn_renderer_qnx.c b/src/virtio/vulkan/vn_renderer_qnx.c
+index d4b33bfb761..be729c8b4bf 100644
+--- a/src/virtio/vulkan/vn_renderer_qnx.c
++++ b/src/virtio/vulkan/vn_renderer_qnx.c
+@@ -20,6 +20,8 @@
+ #include <devctl.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/uio.h>
+ #include <unistd.h>
+@@ -73,16 +75,40 @@ struct qnx_gpu {
+    struct vn_renderer_shmem_cache shmem_cache;
+ };
+ 
++/*
++ * A signal that the calling thread handles ends a devctl with EINTR, which
++ * does not tell whether the resource manager carried it out: repeating it
++ * could create a blob or run commands twice, and not repeating it would
++ * lose them.  So signals wait until it returns.  (qnx_wait, which can take
++ * long and can be repeated, lets them in.)
++ */
++static void
++qnx_block_signals(sigset_t *saved)
++{
++   sigset_t all;
++   sigfillset(&all);
++   pthread_sigmask(SIG_BLOCK, &all, saved);
++}
++
+ static int
+-qnx_devctl(struct qnx_gpu *gpu, int dcmd, void *data, size_t size)
++qnx_devctl_fd(int fd, int dcmd, void *data, size_t size)
+ {
++   sigset_t saved;
++   qnx_block_signals(&saved);
+    /* devctl returns an errno value rather than setting errno. */
+-   const int ret = devctl(gpu->fd, dcmd, data, size, NULL);
++   const int ret = devctl(fd, dcmd, data, size, NULL);
++   pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    if (ret)
+       errno = ret;
+    return ret;
+ }
+ 
++static int
++qnx_devctl(struct qnx_gpu *gpu, int dcmd, void *data, size_t size)
++{
++   return qnx_devctl_fd(gpu->fd, dcmd, data, size);
++}
++
+ /* Sends parts[0..count) and receives the first part back. */
+ static int
+ qnx_devctlv(struct qnx_gpu *gpu,
+@@ -91,8 +117,11 @@ qnx_devctlv(struct qnx_gpu *gpu,
+             int count,
+             bool reply)
+ {
++   sigset_t saved;
++   qnx_block_signals(&saved);
+    const int ret = devctlv(gpu->fd, dcmd, count, reply ? 1 : 0, parts,
+                            reply ? parts : NULL, NULL);
++   pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    if (ret)
+       errno = ret;
+    return ret;
+@@ -332,7 +361,7 @@ qnx_bo_export_dma_buf(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+    const int fd = open(gpu->path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+       return -1;
+-   const int err = devctl(fd, DCMD_VIRTGPU_BIND, &bind, sizeof(bind), NULL);
++   const int err = qnx_devctl_fd(fd, DCMD_VIRTGPU_BIND, &bind, sizeof(bind));
+    if (err) {
+       vn_log(gpu->instance, "BIND failed: %s", strerror(err));
+       close(fd);
+@@ -442,7 +471,7 @@ qnx_bo_create_from_dma_buf(struct vn_renderer *renderer,
+ {
+    struct qnx_gpu *gpu = (struct qnx_gpu *)renderer;
+    struct virtgpu_qnx_bound bound;
+-   if (devctl(fd, DCMD_VIRTGPU_BOUND, &bound, sizeof(bound), NULL))
++   if (qnx_devctl_fd(fd, DCMD_VIRTGPU_BOUND, &bound, sizeof(bound)))
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    return qnx_bo_import_token(gpu, bound.token, size, flags, out_bo);
+ }
+@@ -567,8 +596,11 @@ qnx_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
+       };
+    }
+ 
++   /* Longer than the clock counts is forever. */
++   const int64_t deadline = os_time_get_absolute_timeout(wait->timeout);
++   const bool forever = deadline == (int64_t)OS_TIMEOUT_INFINITE;
+    struct virtgpu_qnx_wait args = {
+-      .timeout_ns = wait->timeout,
++      .timeout_ns = forever ? UINT64_MAX : wait->timeout,
+       .sync_count = wait->sync_count,
+       .wait_any = wait->wait_any,
+    };
+@@ -578,12 +610,16 @@ qnx_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
+    };
+ 
+    int ret;
+-   do {
+-      ret = qnx_devctlv(gpu, DCMD_VIRTGPU_WAIT, parts, 2, false);
+-      /* Restart waits that a signal interrupted.  A long timeout restarts
+-       * from scratch, which is fine for Vulkan's semantics.
++   while ((ret = devctlv(gpu->fd, DCMD_VIRTGPU_WAIT, 2, 0, parts, NULL,
++                         NULL)) == EINTR) {
++      /* A signal interrupted it: wait for the rest of the timeout (at its
++       * end, look once more).
+        */
+-   } while (ret == EINTR);
++      if (!forever) {
++         const int64_t left = deadline - os_time_get_nano();
++         args.timeout_ns = MAX2(left, 0);
++      }
++   }
+ 
+    STACK_ARRAY_FINISH(points);
+ 

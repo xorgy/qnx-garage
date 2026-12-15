@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:37:20 -0500
+Subject: [PATCH] virtio-gpu-virgl: let only global fences signal commands
+ without a ring
+
+With asynchronous fence callbacks, a fence of any context signalled
+every fenced command with a lower fence ID, including those on the
+global timeline (without VIRTIO_GPU_FLAG_INFO_RING_IDX).  Guests number
+all their fences in one sequence, so a context's fence says nothing of
+the global timeline's commands: while a Venus context kept signalling
+fences, the device answered the guest's fenced global commands as soon
+as they were queued, whether virglrenderer was done with them or not.
+Leave them to the global timeline's own fences, as the synchronous
+callbacks do.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index f71f287d94..e14a0cc574 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1293,6 +1293,14 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+                 if (cmd->cmd_hdr.ctx_id != f->ctx_id) {
+                     continue;
+                 }
++            } else if (f->ring_idx != UINT32_MAX) {
++                /*
++                 * Fenced commands without a ring are on the global
++                 * timeline, which only its own fences signal: a context's
++                 * fence says nothing of them, although guests number all
++                 * their fences in one sequence.
++                 */
++                continue;
+             }
+             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+             QTAILQ_REMOVE(&g->fenceq, cmd, next);

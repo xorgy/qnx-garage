@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Thu, 5 Nov 2026 12:13:59 -0500
+Subject: [PATCH] virtio-gpu: keep the previous mode in the EDID
+
+When the UI changes an output's mode (the window is resized, or moves to
+another monitor), the guest gets a new EDID whose preferred mode is the
+new one.  Keep the mode before in it too, as another detailed timing
+(in the CTA extension, or DisplayID if it needs to), so that it stays
+valid while the guest switches: that lets guests follow resizes and
+moves between host monitors smoothly, scanning out the old mode until
+their new one is ready.  The range limits cover both modes.  qemu-edid
+takes the previous mode with -P.
+
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index d5e4c3ac5c..da20a7ff15 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -299,10 +299,23 @@ static void edid_desc_text(uint8_t *desc, uint8_t type,
+  */
+ static void edid_desc_ranges(uint8_t *desc, const Timings *timings,
+                              uint32_t xres, uint32_t yres,
+-                             uint32_t refresh_rate, uint32_t refresh_min)
++                             uint32_t refresh_rate, uint32_t refresh_min,
++                             const Timings *prev_timings, uint32_t prevy,
++                             uint32_t prev_refresh_rate)
+ {
+     uint32_t vmin, vmax, hmin, hmax, clock_mhz;
+     uint64_t vtotal = yres + timings->yblank;
++    uint64_t line_rate = (uint64_t)refresh_rate * vtotal; /* [mHz] */
++    uint64_t clock = timings->clock;
++
++    /* the ranges include the previous mode too */
++    if (prev_timings) {
++        const uint64_t prev_line_rate =
++            (uint64_t)prev_refresh_rate * (prevy + prev_timings->yblank);
++        refresh_rate = MAX(refresh_rate, prev_refresh_rate);
++        line_rate = MAX(line_rate, prev_line_rate);
++        clock = MAX(clock, prev_timings->clock);
++    }
+ 
+     edid_desc_type(desc, 0xfd);
+ 
+@@ -317,9 +330,12 @@ static void edid_desc_ranges(uint8_t *desc, const Timings *timings,
+ 
+     /* line rates over the vertical range, in kHz */
+     hmin = MIN(30, vmin * vtotal / 1000);
+-    hmax = MAX(160, (vmax * vtotal + 999) / 1000);
+-    /* the clock of the preferred mode is in units of 10 kHz */
+-    clock_mhz = MAX(2550, (timings->clock + 99) / 100);
++    hmax = MAX(160, (line_rate + 999999) / 1000000);
++    if (refresh_min) {
++        hmax = MAX(hmax, (vmax * vtotal + 999) / 1000);
++    }
++    /* mode clocks are in units of 10 kHz */
++    clock_mhz = MAX(2550, (clock + 99) / 100);
+ 
+     /* rates of 256 and more use the offset flags */
+     if (vmin > 255) {
+@@ -457,15 +473,43 @@ static void init_displayid(uint8_t *did)
+     edid_checksum(did + 1, did[2] + 4);
+ }
+ 
++static void displayid_type1_timing(uint8_t *b, const Timings *timings,
++                                   uint32_t xres, uint32_t yres,
++                                   bool preferred)
++{
++    b[0] = timings->clock  & 0xff;
++    b[1] = (timings->clock & 0xff00) >> 8;
++    b[2] = (timings->clock & 0xff0000) >> 16;
++
++    b[3] = (preferred ? 0x80 : 0x00) | 0x08; /* aspect ratio undefined */
++
++    stw_le_p(b + 4, 0xffff & (xres - 1));
++    stw_le_p(b + 6, 0xffff & (timings->xblank - 1));
++    stw_le_p(b + 8, 0xffff & (timings->xfront - 1));
++    stw_le_p(b + 10, 0xffff & (timings->xsync - 1));
++
++    stw_le_p(b + 12, 0xffff & (yres - 1));
++    stw_le_p(b + 14, 0xffff & (timings->yblank - 1));
++    stw_le_p(b + 16, 0xffff & (timings->yfront - 1));
++    stw_le_p(b + 18, 0xffff & (timings->ysync - 1));
++}
++
++/*
++ * The preferred mode, and the previous one if it does not fit a detailed
++ * timing descriptor either (prev_timings NULL if there is none).
++ */
+ static void qemu_displayid_generate(uint8_t *did, const Timings *timings,
+                                     uint32_t xres, uint32_t yres,
+-                                    uint32_t xmm, uint32_t ymm)
++                                    uint32_t xmm, uint32_t ymm,
++                                    const Timings *prev_timings,
++                                    uint32_t prevx, uint32_t prevy)
+ {
+     uint8_t *b;
++    const unsigned ntimings = prev_timings ? 2 : 1;
+ 
+     did[0] = 0x70; /* display id extension */
+     did[1] = 0x13; /* version 1.3 */
+-    did[2] = 15 + 23; /* length */
++    did[2] = 15 + 3 + 20 * ntimings; /* length */
+     did[3] = 0x03; /* product type (0x03 == standalone display device) */
+ 
+     /* Display Parameters Data Block */
+@@ -488,23 +532,11 @@ static void qemu_displayid_generate(uint8_t *did, const Timings *timings,
+     b = did + 5 + 15;
+     b[0] = 0x03;   /* tag */
+     b[1] = 0x00;   /* revision */
+-    b[2] = 0x14;   /* block length */
+-
+-    b[3] = timings->clock  & 0xff;
+-    b[4] = (timings->clock & 0xff00) >> 8;
+-    b[5] = (timings->clock & 0xff0000) >> 16;
+-
+-    b[6] = 0x88;   /* preferred; leave aspect ratio undefined */
+-
+-    stw_le_p(b + 7, 0xffff & (xres - 1));
+-    stw_le_p(b + 9, 0xffff & (timings->xblank - 1));
+-    stw_le_p(b + 11, 0xffff & (timings->xfront - 1));
+-    stw_le_p(b + 13, 0xffff & (timings->xsync - 1));
+-
+-    stw_le_p(b + 15, 0xffff & (yres - 1));
+-    stw_le_p(b + 17, 0xffff & (timings->yblank - 1));
+-    stw_le_p(b + 19, 0xffff & (timings->yfront - 1));
+-    stw_le_p(b + 21, 0xffff & (timings->ysync - 1));
++    b[2] = 20 * ntimings; /* block length */
++    displayid_type1_timing(b + 3, timings, xres, yres, true);
++    if (prev_timings) {
++        displayid_type1_timing(b + 3 + 20, prev_timings, prevx, prevy, false);
++    }
+ 
+     edid_checksum(did + 1, did[2] + 4);
+ }
+@@ -525,6 +557,8 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     uint32_t large_screen = 0;
+     Timings dtd_timings;
+     bool has_dtd;
++    Timings prev_timings;
++    bool has_prev, prev_fits_dtd = false;
+ 
+     /* =============== set defaults  =============== */
+ 
+@@ -571,6 +605,19 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         has_dtd = !large_screen;
+     }
+ 
++    /* the previous mode, if it is not the preferred one */
++    has_prev = info->prevx && info->prevy &&
++               (info->prevx != info->prefx || info->prevy != info->prefy ||
++                info->prev_refresh_rate != info->refresh_rate);
++    if (has_prev) {
++        generate_timings(&prev_timings,
++                         info->prev_refresh_rate ? info->prev_refresh_rate
++                                                 : 75000,
++                         info->prevx, info->prevy);
++        prev_fits_dtd = info->prevx < 4096 && info->prevy < 4096 &&
++                        prev_timings.clock < 65536;
++    }
++
+     /* =============== extensions  =============== */
+ 
+     if (size >= 256) {
+@@ -579,7 +626,7 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         edid_ext_dta(dta);
+     }
+ 
+-    if (size >= 384 && large_screen) {
++    if (size >= 384 && (large_screen || (has_prev && !prev_fits_dtd))) {
+         did = edid + 256;
+         edid[126]++;
+         init_displayid(did);
+@@ -676,7 +723,10 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+      */
+ 
+     edid_desc_ranges(desc, &timings, info->prefx, info->prefy,
+-                     refresh_rate, refresh_min);
++                     refresh_rate, refresh_min,
++                     has_prev ? &prev_timings : NULL, info->prevy,
++                     info->prev_refresh_rate ? info->prev_refresh_rate
++                                             : 75000);
+     desc = edid_desc_next(edid, dta, desc);
+ 
+     if (desc && info->name) {
+@@ -704,11 +754,27 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
++    /*
++     * The previous mode, in the CTA extension's detailed timings (nothing
++     * else goes there).
++     */
++    if (has_prev && prev_fits_dtd && dta && dta[2] + 18 <= 127) {
++        /*
++         * The image size is the display's, the same for every timing
++         * (not one of the mode's aspect ratio, which edid-decode flags).
++         */
++        edid_desc_timing(dta + dta[2], &prev_timings, info->prevx, info->prevy,
++                         width_mm, height_mm);
++    }
++
+     /* =============== display id extensions =============== */
+ 
+-    if (did && large_screen) {
++    if (did) {
+         qemu_displayid_generate(did, &timings, info->prefx, info->prefy,
+-                                width_mm, height_mm);
++                                width_mm, height_mm,
++                                has_prev && !prev_fits_dtd ? &prev_timings
++                                                           : NULL,
++                                info->prevx, info->prevy);
+     }
+ 
+     /* =============== finish up =============== */
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 0f738d0240..638622f1c8 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -80,6 +80,9 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .refresh_rate = g->req_state[scanout].refresh_rate,
+         .refresh_min = g->conf.refresh_min,
+         .subpixel = virtio_gpu_edid_subpixel(g->req_state[scanout].subpixel),
++        .prevx = g->req_state[scanout].prev_width,
++        .prevy = g->req_state[scanout].prev_height,
++        .prev_refresh_rate = g->req_state[scanout].prev_refresh_rate,
+     };
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+@@ -121,6 +124,20 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+         return;
+     }
+ 
++    /*
++     * A new mode becomes the preferred one; the one before stays valid, so
++     * that guests can follow resizes and moves between host monitors
++     * smoothly.
++     */
++    if (g->req_state[idx].width && g->req_state[idx].height &&
++        (info->width != g->req_state[idx].width ||
++         info->height != g->req_state[idx].height ||
++         info->refresh_rate != g->req_state[idx].refresh_rate)) {
++        g->req_state[idx].prev_width = g->req_state[idx].width;
++        g->req_state[idx].prev_height = g->req_state[idx].height;
++        g->req_state[idx].prev_refresh_rate = g->req_state[idx].refresh_rate;
++    }
++
+     g->req_state[idx].x = info->xoff;
+     g->req_state[idx].y = info->yoff;
+     g->req_state[idx].refresh_rate = info->refresh_rate;
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index ab561ba8f4..4f0b32787f 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -31,6 +31,13 @@ typedef struct qemu_edid_info {
+      */
+     uint32_t    refresh_min;
+     uint8_t     subpixel; /* QEMU_EDID_SUBPIXEL_* */
++    /*
++     * The mode before the preferred one changed (prevx 0 if none), which
++     * stays valid so that the guest can switch to the new one at its pace.
++     */
++    uint32_t    prevx;
++    uint32_t    prevy;
++    uint32_t    prev_refresh_rate; /* [mHz] */
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index bc28c982d7..4aee62e164 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -99,6 +99,9 @@ struct virtio_gpu_requested_state {
+     uint32_t width, height;
+     uint32_t refresh_rate;
+     QemuUISubpixel subpixel;
++    /* the mode before the last change, which stays valid */
++    uint32_t prev_width, prev_height;
++    uint32_t prev_refresh_rate;
+     int x, y;
+ };
+ 
+diff --git a/qemu-edid.c b/qemu-edid.c
+index 15dfbd4208..341fee3bb8 100644
+--- a/qemu-edid.c
++++ b/qemu-edid.c
+@@ -38,6 +38,7 @@ static void usage(FILE *out)
+             "    -r <rate>      set refresh rate [mHz]\n"
+             "    -m <rate>      set minimum refresh rate of a variable\n"
+             "                   refresh rate display [mHz]\n"
++            "    -P <w>x<h>@<rate>  set the previous mode (rate in mHz)\n"
+             "    -p <layout>    set subpixel layout (0: unknown,\n"
+             "                   1: RGB vertical stripes, 2: RGB horizontal)\n"
+             "\n");
+@@ -52,7 +53,7 @@ int main(int argc, char *argv[])
+     int rc;
+ 
+     for (;;) {
+-        rc = getopt(argc, argv, "ho:x:y:X:Y:d:v:n:s:r:m:p:");
++        rc = getopt(argc, argv, "ho:x:y:X:Y:d:v:n:s:r:m:p:P:");
+         if (rc == -1) {
+             break;
+         }
+@@ -114,6 +115,13 @@ int main(int argc, char *argv[])
+                 exit(1);
+             }
+             break;
++        case 'P':
++            if (sscanf(optarg, "%ux%u@%u", &info.prevx, &info.prevy,
++                       &info.prev_refresh_rate) != 3) {
++                fprintf(stderr, "not a mode: %s\n", optarg);
++                exit(1);
++            }
++            break;
+         case 'p': {
+             unsigned int layout;
+             if (qemu_strtoui(optarg, NULL, 10, &layout) < 0 || layout > 2) {

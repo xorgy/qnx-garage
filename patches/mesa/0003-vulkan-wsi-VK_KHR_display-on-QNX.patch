@@ -1,0 +1,2343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Sat, 7 Nov 2026 18:46:20 -0500
+Subject: [PATCH] vulkan/wsi: VK_KHR_display on QNX
+
+A VK_KHR_display backend for devg-virtgpu's scanouts, which the QNX build
+uses in place of wsi_common_display.c.  Each scanout is a display with one
+plane, and its EDID gives the modes, the preferred one first.  Displays
+change at run time (as the host's window is resized): the preferred mode
+follows, the modes listed before stay valid, and swapchains of another
+size return VK_SUBOPTIMAL_KHR.
+
+Swapchain images are blitted to linear, exportable buffers whose blobs
+the host scans out.  When the host can scan out a tiled layout that the
+device renders to, images are rendered in that layout and flipped as
+they are, with a release to the foreign queue in place of the blit.
+Swapchains come and go with every change of mode, and exportable memory
+is what costs when one is made, so the buffers of destroyed swapchains
+are kept for the next, and while swapchains come in quick succession
+they blit from those rather than render in place.
+
+A thread per swapchain flips each presented image once its blit is done,
+then waits for the host to have drawn it, which is the vblank (for hosts
+that complete flips at once, it paces itself to the mode's refresh rate).
+A swapchain destroyed while a newer one of the device presents to the
+same display leaves its last image there until the newer one replaces
+it, so that following a change of mode does not blank the display.
+
+Venus gives the WSI its devg-virtgpu connection as the display fd and the
+blob of a memory (get_virtgpu_blob), frees the kept buffers of a device
+as it is destroyed (wsi_display_release_device), and presents without
+its async present thread: the WSI waits for the blits in its own thread.
+VK_EXT_display_surface_counter and VK_EXT_acquire_drm_display are not
+supported on QNX.
+
+diff --git a/meson.build b/meson.build
+index 7a359df5576..59c8d2d74d6 100644
+--- a/meson.build
++++ b/meson.build
+@@ -509,6 +509,8 @@ with_platform_haiku = _platforms.contains('haiku')
+ with_platform_windows = _platforms.contains('windows')
+ with_platform_macos = _platforms.contains('macos')
+ with_platform_display = system_has_kms_drm and not cc.has_define('__ANDROID__')
++# VK_KHR_display on devg-virtgpu's scanouts
++with_platform_qnx_display = host_machine.system() == 'qnx'
+ 
+ with_gfxstream_emulated_android = with_gfxstream_vk and with_platform_android and host_machine.system() == 'linux'
+ if with_gfxstream_emulated_android
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index ce3e5914323..00b76ac2f27 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -142,7 +142,7 @@ endif
+ 
+ if with_platform_wayland or with_platform_x11 or \
+    (system_has_kms_drm and not with_platform_android) or \
+-   with_platform_windows
++   with_platform_windows or with_platform_qnx_display
+   libvn_files += files('vn_wsi.c')
+   vn_c_args += '-DVN_USE_WSI_PLATFORM'
+ endif
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index ffbb54dd2df..b5e50e8a6a6 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -659,6 +659,11 @@ vn_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
+    assert(list_is_empty(&dev->chains));
+    simple_mtx_destroy(&dev->mutex);
+ 
++#if DETECT_OS_QNX && defined(VK_USE_PLATFORM_DISPLAY_KHR)
++   /* the display keeps scanout buffers of the device's swapchains */
++   wsi_display_release_device(&dev->physical_device->wsi_device, device);
++#endif
++
+    vn_image_reqs_cache_fini(dev);
+    vn_buffer_reqs_cache_fini(dev);
+ 
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index 3af056169da..1d5d0afef29 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -63,8 +63,11 @@ static const struct vk_instance_extension_table
+       .KHR_display = true,
+       .KHR_get_display_properties2 = true,
+       .EXT_direct_mode_display = true,
++#if !DETECT_OS_QNX
++      /* QNX's display (wsi_common_qnx_display.c) has no counters or DRM */
+       .EXT_display_surface_counter = true,
+       .EXT_acquire_drm_display = true,
++#endif
+ #endif
+    };
+ 
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index 1e7402dd5a8..e52c9f1addd 100644
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -230,6 +230,17 @@ VkResult
+ vn_renderer_create_qnx(struct vn_instance *instance,
+                        const VkAllocationCallbacks *alloc,
+                        struct vn_renderer **renderer);
++
++/* The connection to devg-virtgpu, for the display WSI, or -1 if the
++ * renderer is not devg-virtgpu.
++ */
++int
++vn_renderer_qnx_get_fd(struct vn_renderer *renderer);
++
++/* The devg-virtgpu handle of a bo, or 0. */
++uint32_t
++vn_renderer_qnx_bo_handle(struct vn_renderer *renderer,
++                          struct vn_renderer_bo *bo);
+ #endif
+ 
+ VkResult
+diff --git a/src/virtio/vulkan/vn_renderer_qnx.c b/src/virtio/vulkan/vn_renderer_qnx.c
+index 15ecf12eeb4..d4b33bfb761 100644
+--- a/src/virtio/vulkan/vn_renderer_qnx.c
++++ b/src/virtio/vulkan/vn_renderer_qnx.c
+@@ -696,6 +696,23 @@ qnx_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
+    vk_free(alloc, gpu);
+ }
+ 
++int
++vn_renderer_qnx_get_fd(struct vn_renderer *renderer)
++{
++   if (renderer->ops.destroy != qnx_destroy)
++      return -1;
++   return ((struct qnx_gpu *)renderer)->fd;
++}
++
++uint32_t
++vn_renderer_qnx_bo_handle(struct vn_renderer *renderer,
++                          struct vn_renderer_bo *bo)
++{
++   if (renderer->ops.destroy != qnx_destroy || !bo)
++      return 0;
++   return ((struct qnx_bo *)bo)->handle;
++}
++
+ static VkResult
+ qnx_init_device(struct qnx_gpu *gpu)
+ {
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 62a1ca25b76..b4c5049a570 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -14,6 +14,7 @@
+ #include "wsi_common_entrypoints.h"
+ 
+ #include "vn_device.h"
++#include "vn_device_memory.h"
+ #include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+@@ -119,6 +120,16 @@ vn_wsi_chains_unlock(struct vn_device *dev,
+    }
+ }
+ 
++#if DETECT_OS_QNX
++static uint32_t
++vn_wsi_get_virtgpu_blob(VkDevice device, VkDeviceMemory memory)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_device_memory *mem = vn_device_memory_from_handle(memory);
++   return vn_renderer_qnx_bo_handle(dev->renderer, mem->base_bo);
++}
++#endif
++
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ {
+@@ -131,12 +142,21 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
++#if DETECT_OS_QNX
++   /* The QNX WSIs show exportable device memory. */
++   const bool use_sw_device =
++      !physical_dev->external_memory.renderer_handle_type;
++   const int display_fd =
++      vn_renderer_qnx_get_fd(physical_dev->instance->renderer);
++#else
++   const int display_fd = -1;
+    const bool use_sw_device =
+       !physical_dev->base.vk.supported_extensions
+           .EXT_external_memory_dma_buf ||
+       (physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+        physical_dev->renderer_driver_version <
+           VN_MAKE_NVIDIA_VERSION(590, 48, 1, 0));
++#endif
+ 
+    /* Normally Venus on Nvidia GPUs takes the prime blit path. The exception
+     * is when KWin or any wlroots based compositors are used:
+@@ -178,7 +198,8 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+       &physical_dev->instance->base.vk.alloc;
+    VkResult result = wsi_device_init(
+       &physical_dev->wsi_device, vn_physical_device_to_handle(physical_dev),
+-      vn_wsi_proc_addr, alloc, -1, &physical_dev->instance->drirc.options,
++      vn_wsi_proc_addr, alloc, display_fd,
++      &physical_dev->instance->drirc.options,
+       &(struct wsi_device_options){
+          .sw_device = use_sw_device,
+          .extra_xwayland_image = true,
+@@ -187,6 +208,9 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+       return result;
+ 
+    physical_dev->wsi_device.supports_scanout = false;
++#if DETECT_OS_QNX
++   physical_dev->wsi_device.get_virtgpu_blob = vn_wsi_get_virtgpu_blob;
++#endif
+    physical_dev->wsi_device.supports_modifiers =
+       physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
+    physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
+@@ -1016,7 +1040,13 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+ 
+-   if (!dev->renderer->info.has_implicit_fencing &&
++   /* The async present thread waits for the blits on the CPU, as window
++    * systems without fences need.  The QNX WSIs wait for them in their own
++    * present threads, and their images become free only once a present has
++    * reached them: an acquire waiting for one would hold the lock that the
++    * async present thread needs to get there.
++    */
++   if (!DETECT_OS_QNX && !dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+       struct vn_queue *queue = vn_queue_from_handle(_queue);
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index c4945c526a6..53c4254d25c 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -57,6 +57,8 @@ endif
+ if with_platform_display
+   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
++elif with_platform_qnx_display
++  vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
+ if with_xlib_lease
+   vulkan_wsi_deps += [dep_xlib_xrandr]
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index f39caca9bb1..b0fb64d6a4a 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -40,6 +40,8 @@ endif
+ 
+ if with_platform_display
+   files_vulkan_wsi += files('wsi_common_display.c')
++elif with_platform_qnx_display
++  files_vulkan_wsi += files('wsi_common_qnx_display.c')
+ endif
+ 
+ wsi_entrypoints = custom_target(
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index fef8aeef8bf..e71cf945bb4 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -211,6 +211,13 @@ struct wsi_device {
+     */
+    struct vk_queue *(*get_blit_queue)(VkDevice device);
+ 
++   /*
++    * For the QNX display: the devg-virtgpu handle of the blob backing a
++    * memory, on the connection that is the display fd, or 0 if there is
++    * none.
++    */
++   uint32_t (*get_virtgpu_blob)(VkDevice device, VkDeviceMemory memory);
++
+ #define WSI_CB(cb) PFN_vk##cb cb
+    WSI_CB(AllocateMemory);
+    WSI_CB(AllocateCommandBuffers);
+@@ -282,6 +289,15 @@ wsi_device_init(struct wsi_device *wsi,
+                 const struct driOptionCache *dri_options,
+                 const struct wsi_device_options *device_options);
+ 
++#ifdef __QNX__
++/*
++ * Frees the scanout buffers that the QNX display keeps of a device for its
++ * next swapchains.  Drivers call it before destroying the device.
++ */
++void
++wsi_display_release_device(struct wsi_device *wsi, VkDevice device);
++#endif
++
+ void
+ wsi_device_finish(struct wsi_device *wsi,
+                   const VkAllocationCallbacks *alloc);
+diff --git a/src/vulkan/wsi/wsi_common_qnx_display.c b/src/vulkan/wsi/wsi_common_qnx_display.c
+new file mode 100644
+index 00000000000..d08d1635be4
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_qnx_display.c
+@@ -0,0 +1,2048 @@
++/*
++ * Copyright 2026 Aaron Muir Hamilton
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_KHR_display on QNX, for devg-virtgpu (src/virtio/qnx/virtgpu_qnx.h):
++ * its scanouts are the displays, each with one plane, and its EDIDs give
++ * the modes.
++ *
++ * Swapchain images are rendered as usual and blitted to a linear,
++ * exportable buffer whose blob the device scans out directly.  A thread
++ * per swapchain flips each presented image as soon as its blit is done,
++ * then waits for the host to have drawn it: that is the vblank (hosts
++ * whose virtio-gpu reports draws pace the guest to the window it is shown
++ * in; for others, the thread paces itself to the mode's refresh rate).
++ * The image shown before is free again once the host has drawn the new one.
++ * A swapchain destroyed while a newer one of the device presents to the
++ * same display leaves its last image there until the newer one replaces it,
++ * so that following a change of mode doesn't blank the display.
++ *
++ * Displays change at runtime (the host window is resized, or moves to
++ * another monitor): their preferred mode changes, while the modes before
++ * stay valid, and swapchains of other sizes report VK_SUBOPTIMAL_KHR so
++ * that the application can follow.
++ */
++
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <devctl.h>
++
++#include "drm-uapi/drm_fourcc.h"
++#include "util/cnd_monotonic.h"
++#include "util/list.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_math.h"
++#include "util/u_thread.h"
++#include "virtio/qnx/virtgpu_qnx.h"
++#include "vk_format.h"
++#include "vk_instance.h"
++#include "vk_physical_device.h"
++#include "vk_queue.h"
++#include "vk_util.h"
++#include "wsi_common_entrypoints.h"
++#include "wsi_common_private.h"
++
++struct wsi_qnx_display;
++struct wsi_qnx_connector;
++struct wsi_qnx_swapchain;
++
++struct wsi_qnx_mode {
++   struct list_head link;
++   struct wsi_qnx_connector *connector;
++   uint32_t width;
++   uint32_t height;
++   uint32_t refresh_mhz;
++   /* made by vkCreateDisplayModeKHR rather than listed by the display */
++   bool created;
++};
++
++struct wsi_qnx_connector {
++   struct wsi_qnx_display *wsi;
++   uint32_t scanout;
++   bool connected;
++   struct virtgpu_qnx_display info;
++   struct virtgpu_qnx_scanout_formats scanout_formats;
++   char name[64];
++   /* every mode ever listed or made, so that handles stay valid */
++   struct list_head modes;
++   /* the live swapchains on it, and the memory the scanout shows */
++   struct list_head chains;
++   VkDeviceMemory shown;
++   /* presents to it, in order, and the latest one flipped (the present
++    * threads of two swapchains, during a change of mode, race to flip)
++    */
++   uint64_t present_seq;
++   uint64_t flipped_seq;
++   /* when the last swapchain was made for it (a resize goes on while they
++    * come in quick succession)
++    */
++   uint64_t last_chain_ns;
++};
++
++struct wsi_qnx_display {
++   struct wsi_interface base;
++   const VkAllocationCallbacks *alloc;
++   int fd;
++
++   mtx_t mutex;
++   uint32_t generation; /* of the connectors' information */
++   uint32_t count;
++   struct wsi_qnx_connector connectors[VIRTGPU_QNX_MAX_SCANOUTS];
++
++   /* scanout buffers for swapchains to come (struct wsi_qnx_buffer) */
++   struct list_head pool;
++   uint32_t pool_count;
++};
++
++typedef struct wsi_qnx_mode wsi_qnx_mode;
++typedef struct wsi_qnx_connector wsi_qnx_connector;
++ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_qnx_mode, VkDisplayModeKHR)
++ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_qnx_connector, VkDisplayKHR)
++
++static struct wsi_qnx_display *
++wsi_qnx_get(struct wsi_device *wsi_device)
++{
++   return (struct wsi_qnx_display *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
++}
++
++static struct wsi_qnx_display *
++wsi_qnx_from_pdevice(VkPhysicalDevice physicalDevice)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   return wsi_qnx_get(pdevice->wsi_device);
++}
++
++static bool
++mode_matches(const struct wsi_qnx_mode *mode, uint32_t width, uint32_t height,
++             uint32_t refresh_mhz)
++{
++   /* rates within a hundredth of a hertz are the same */
++   const uint32_t d = mode->refresh_mhz > refresh_mhz
++                         ? mode->refresh_mhz - refresh_mhz
++                         : refresh_mhz - mode->refresh_mhz;
++   return mode->width == width && mode->height == height && d < 10;
++}
++
++static struct wsi_qnx_mode *
++connector_find_mode(struct wsi_qnx_connector *connector, uint32_t width,
++                    uint32_t height, uint32_t refresh_mhz)
++{
++   list_for_each_entry(struct wsi_qnx_mode, mode, &connector->modes, link) {
++      if (mode_matches(mode, width, height, refresh_mhz))
++         return mode;
++   }
++   return NULL;
++}
++
++static struct wsi_qnx_mode *
++connector_add_mode(struct wsi_qnx_connector *connector, uint32_t width,
++                   uint32_t height, uint32_t refresh_mhz, bool created)
++{
++   struct wsi_qnx_mode *mode =
++      connector_find_mode(connector, width, height, refresh_mhz);
++   if (mode)
++      return mode;
++
++   mode = vk_zalloc(connector->wsi->alloc, sizeof(*mode), 8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!mode)
++      return NULL;
++   mode->connector = connector;
++   mode->width = width;
++   mode->height = height;
++   mode->refresh_mhz = refresh_mhz;
++   mode->created = created;
++   list_addtail(&mode->link, &connector->modes);
++   return mode;
++}
++
++/* Whether a mode is valid now: listed by the display, or made. */
++static bool
++mode_valid(const struct wsi_qnx_mode *mode)
++{
++   const struct wsi_qnx_connector *connector = mode->connector;
++   if (mode->created)
++      return connector->connected;
++   for (uint32_t i = 0; i < connector->info.mode_count; i++) {
++      const struct virtgpu_qnx_mode *m = &connector->info.modes[i];
++      if (mode_matches(mode, m->width, m->height, m->refresh_mhz))
++         return connector->connected;
++   }
++   return false;
++}
++
++/* Brings the connectors up to date with the device.  Must hold the mutex. */
++static VkResult
++wsi_qnx_update_locked(struct wsi_qnx_display *wsi)
++{
++   if (wsi->fd < 0)
++      return VK_SUCCESS;
++
++   struct virtgpu_qnx_display_info info;
++   const int ret =
++      devctl(wsi->fd, DCMD_VIRTGPU_DISPLAY_INFO, &info, sizeof(info), NULL);
++   if (ret)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (info.generation == wsi->generation)
++      return VK_SUCCESS;
++
++   wsi->count = MIN2(info.count, VIRTGPU_QNX_MAX_SCANOUTS);
++   for (uint32_t i = 0; i < wsi->count; i++) {
++      struct wsi_qnx_connector *connector = &wsi->connectors[i];
++      const struct virtgpu_qnx_display *d = &info.displays[i];
++
++      connector->info = *d;
++      connector->connected = d->flags & VIRTGPU_QNX_DISPLAY_ENABLED;
++      connector->scanout_formats = (struct virtgpu_qnx_scanout_formats){
++         .scanout = i,
++      };
++      if (connector->connected &&
++          devctl(wsi->fd, DCMD_VIRTGPU_SCANOUT_FORMATS,
++                 &connector->scanout_formats,
++                 sizeof(connector->scanout_formats), NULL))
++         connector->scanout_formats.count = 0;
++      if (d->name[0])
++         snprintf(connector->name, sizeof(connector->name), "%s %s (virtio-gpu %u)",
++                  d->make, d->name, i);
++      else
++         snprintf(connector->name, sizeof(connector->name), "virtio-gpu %u", i);
++
++      for (uint32_t m = 0; m < d->mode_count; m++) {
++         if (!connector_add_mode(connector, d->modes[m].width, d->modes[m].height,
++                                 d->modes[m].refresh_mhz, false))
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++   }
++   wsi->generation = info.generation;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_qnx_update(struct wsi_qnx_display *wsi)
++{
++   mtx_lock(&wsi->mutex);
++   const VkResult result = wsi_qnx_update_locked(wsi);
++   mtx_unlock(&wsi->mutex);
++   return result;
++}
++
++/* ----- VK_KHR_display ---------------------------------------------------- */
++
++static void
++fill_display_properties(struct wsi_qnx_connector *connector,
++                        VkDisplayProperties2KHR *props2)
++{
++   VkDisplayPropertiesKHR *props = &props2->displayProperties;
++   const struct virtgpu_qnx_display *d = &connector->info;
++
++   props->display = wsi_qnx_connector_to_handle(connector);
++   props->displayName = connector->name;
++   props->physicalResolution = (VkExtent2D){d->width, d->height};
++   /* The physical size of the scanout's area on the host; without an EDID,
++    * assume 96 dpi.
++    */
++   props->physicalDimensions = (VkExtent2D){
++      d->width_mm ? d->width_mm : (uint32_t)(d->width * 25.4 / 96 + 0.5),
++      d->height_mm ? d->height_mm : (uint32_t)(d->height * 25.4 / 96 + 0.5),
++   };
++   props->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   props->planeReorderPossible = VK_FALSE;
++   props->persistentContent = VK_FALSE;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayProperties2KHR(VkPhysicalDevice physicalDevice,
++                                           uint32_t *pPropertyCount,
++                                           VkDisplayProperties2KHR *pProperties)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_from_pdevice(physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   mtx_lock(&wsi->mutex);
++   const VkResult result = wsi_qnx_update_locked(wsi);
++   if (result != VK_SUCCESS) {
++      mtx_unlock(&wsi->mutex);
++      *pPropertyCount = 0;
++      return result;
++   }
++   for (uint32_t i = 0; i < wsi->count; i++) {
++      if (!wsi->connectors[i].connected)
++         continue;
++      vk_outarray_append_typed(VkDisplayProperties2KHR, &out, prop) {
++         fill_display_properties(&wsi->connectors[i], prop);
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice physicalDevice,
++                                          uint32_t *pPropertyCount,
++                                          VkDisplayPropertiesKHR *pProperties)
++{
++   if (!pProperties) {
++      return wsi_GetPhysicalDeviceDisplayProperties2KHR(physicalDevice,
++                                                        pPropertyCount, NULL);
++   }
++
++   VkDisplayProperties2KHR props2[VIRTGPU_QNX_MAX_SCANOUTS];
++   uint32_t count = MIN2(*pPropertyCount, VIRTGPU_QNX_MAX_SCANOUTS);
++   for (uint32_t i = 0; i < count; i++) {
++      props2[i] = (VkDisplayProperties2KHR){
++         .sType = VK_STRUCTURE_TYPE_DISPLAY_PROPERTIES_2_KHR,
++      };
++   }
++   const VkResult result =
++      wsi_GetPhysicalDeviceDisplayProperties2KHR(physicalDevice, &count, props2);
++   for (uint32_t i = 0; i < count; i++)
++      pProperties[i] = props2[i].displayProperties;
++   *pPropertyCount = count;
++   return result;
++}
++
++static void
++fill_plane_properties(struct wsi_qnx_connector *connector,
++                      VkDisplayPlanePropertiesKHR *props)
++{
++   /* Plane i is the scanout of display i. */
++   props->currentDisplay = connector->connected
++                              ? wsi_qnx_connector_to_handle(connector)
++                              : VK_NULL_HANDLE;
++   props->currentStackIndex = 0;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(VkPhysicalDevice physicalDevice,
++                                               uint32_t *pPropertyCount,
++                                               VkDisplayPlanePropertiesKHR *pProperties)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_from_pdevice(physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayPlanePropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   wsi_qnx_update(wsi);
++   mtx_lock(&wsi->mutex);
++   for (uint32_t i = 0; i < wsi->count; i++) {
++      vk_outarray_append_typed(VkDisplayPlanePropertiesKHR, &out, prop) {
++         fill_plane_properties(&wsi->connectors[i], prop);
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPlaneProperties2KHR(VkPhysicalDevice physicalDevice,
++                                                uint32_t *pPropertyCount,
++                                                VkDisplayPlaneProperties2KHR *pProperties)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_from_pdevice(physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayPlaneProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   wsi_qnx_update(wsi);
++   mtx_lock(&wsi->mutex);
++   for (uint32_t i = 0; i < wsi->count; i++) {
++      vk_outarray_append_typed(VkDisplayPlaneProperties2KHR, &out, prop) {
++         fill_plane_properties(&wsi->connectors[i], &prop->displayPlaneProperties);
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneSupportedDisplaysKHR(VkPhysicalDevice physicalDevice,
++                                        uint32_t planeIndex,
++                                        uint32_t *pDisplayCount,
++                                        VkDisplayKHR *pDisplays)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_from_pdevice(physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayKHR, out, pDisplays, pDisplayCount);
++
++   mtx_lock(&wsi->mutex);
++   if (planeIndex < wsi->count && wsi->connectors[planeIndex].connected) {
++      vk_outarray_append_typed(VkDisplayKHR, &out, display) {
++         *display = wsi_qnx_connector_to_handle(&wsi->connectors[planeIndex]);
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++static void
++fill_mode_properties(struct wsi_qnx_mode *mode,
++                     VkDisplayModePropertiesKHR *props)
++{
++   props->displayMode = wsi_qnx_mode_to_handle(mode);
++   props->parameters.visibleRegion = (VkExtent2D){mode->width, mode->height};
++   props->parameters.refreshRate = mode->refresh_mhz;
++}
++
++/* Runs body for each valid mode of a connector: the display's in its order
++ * (the preferred one first), then the ones made.  Must hold the mutex.
++ */
++#define FOR_EACH_VALID_MODE(connector, mode, body)                           \
++   do {                                                                      \
++      for (uint32_t i_ = 0; (connector)->connected &&                        \
++                            i_ < (connector)->info.mode_count; i_++) {        \
++         const struct virtgpu_qnx_mode *m_ = &(connector)->info.modes[i_];   \
++         struct wsi_qnx_mode *mode = connector_find_mode(                    \
++            (connector), m_->width, m_->height, m_->refresh_mhz);            \
++         if (mode && !mode->created) {                                       \
++            body                                                             \
++         }                                                                   \
++      }                                                                      \
++      list_for_each_entry(struct wsi_qnx_mode, mode, &(connector)->modes,    \
++                          link) {                                            \
++         if (mode->created && mode_valid(mode)) {                            \
++            body                                                             \
++         }                                                                   \
++      }                                                                      \
++   } while (0)
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayModePropertiesKHR(VkPhysicalDevice physicalDevice,
++                                VkDisplayKHR display,
++                                uint32_t *pPropertyCount,
++                                VkDisplayModePropertiesKHR *pProperties)
++{
++   struct wsi_qnx_connector *connector = wsi_qnx_connector_from_handle(display);
++   struct wsi_qnx_display *wsi = connector->wsi;
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayModePropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   wsi_qnx_update(wsi);
++   mtx_lock(&wsi->mutex);
++   FOR_EACH_VALID_MODE(connector, mode, {
++      vk_outarray_append_typed(VkDisplayModePropertiesKHR, &out, prop) {
++         fill_mode_properties(mode, prop);
++      }
++   });
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayModeProperties2KHR(VkPhysicalDevice physicalDevice,
++                                 VkDisplayKHR display,
++                                 uint32_t *pPropertyCount,
++                                 VkDisplayModeProperties2KHR *pProperties)
++{
++   struct wsi_qnx_connector *connector = wsi_qnx_connector_from_handle(display);
++   struct wsi_qnx_display *wsi = connector->wsi;
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayModeProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   wsi_qnx_update(wsi);
++   mtx_lock(&wsi->mutex);
++   FOR_EACH_VALID_MODE(connector, mode, {
++      vk_outarray_append_typed(VkDisplayModeProperties2KHR, &out, prop) {
++         fill_mode_properties(mode, &prop->displayModeProperties);
++      }
++   });
++   mtx_unlock(&wsi->mutex);
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateDisplayModeKHR(VkPhysicalDevice physicalDevice,
++                         VkDisplayKHR display,
++                         const VkDisplayModeCreateInfoKHR *pCreateInfo,
++                         const VkAllocationCallbacks *pAllocator,
++                         VkDisplayModeKHR *pMode)
++{
++   struct wsi_qnx_connector *connector = wsi_qnx_connector_from_handle(display);
++   struct wsi_qnx_display *wsi = connector->wsi;
++   const VkDisplayModeParametersKHR *p = &pCreateInfo->parameters;
++
++   if (pCreateInfo->flags || !p->visibleRegion.width ||
++       !p->visibleRegion.height || !p->refreshRate)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   /* The display is virtual: it takes any size up to what images can be. */
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   const uint32_t max = pdevice->wsi_device->maxImageDimension2D;
++   if (p->visibleRegion.width > max || p->visibleRegion.height > max)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   mtx_lock(&wsi->mutex);
++   struct wsi_qnx_mode *mode = connector_find_mode(
++      connector, p->visibleRegion.width, p->visibleRegion.height, p->refreshRate);
++   if (!mode || !mode_valid(mode)) {
++      mode = connector_add_mode(connector, p->visibleRegion.width,
++                                p->visibleRegion.height, p->refreshRate, true);
++      if (mode)
++         mode->created = true;
++   }
++   mtx_unlock(&wsi->mutex);
++   if (!mode)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   *pMode = wsi_qnx_mode_to_handle(mode);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneCapabilitiesKHR(VkPhysicalDevice physicalDevice,
++                                   VkDisplayModeKHR _mode,
++                                   uint32_t planeIndex,
++                                   VkDisplayPlaneCapabilitiesKHR *pCapabilities)
++{
++   struct wsi_qnx_mode *mode = wsi_qnx_mode_from_handle(_mode);
++   const VkExtent2D extent = {mode->width, mode->height};
++
++   /* The plane covers the mode, unscaled and opaque. */
++   *pCapabilities = (VkDisplayPlaneCapabilitiesKHR){
++      .supportedAlpha = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
++      .minSrcExtent = extent,
++      .maxSrcExtent = extent,
++      .minDstExtent = extent,
++      .maxDstExtent = extent,
++   };
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneCapabilities2KHR(VkPhysicalDevice physicalDevice,
++                                    const VkDisplayPlaneInfo2KHR *pDisplayPlaneInfo,
++                                    VkDisplayPlaneCapabilities2KHR *pCapabilities)
++{
++   const VkResult result = wsi_GetDisplayPlaneCapabilitiesKHR(
++      physicalDevice, pDisplayPlaneInfo->mode, pDisplayPlaneInfo->planeIndex,
++      &pCapabilities->capabilities);
++
++   vk_foreach_struct(sType, ext, pCapabilities->pNext) {
++      if (sType == VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR)
++         ((VkSurfaceProtectedCapabilitiesKHR *)ext)->supportsProtected = VK_FALSE;
++   }
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateDisplayPlaneSurfaceKHR(VkInstance _instance,
++                                 const VkDisplaySurfaceCreateInfoKHR *pCreateInfo,
++                                 const VkAllocationCallbacks *pAllocator,
++                                 VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++
++   VkIcdSurfaceDisplay *surface =
++      vk_zalloc2(&instance->alloc, pAllocator, sizeof(*surface), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_DISPLAY;
++   surface->displayMode = pCreateInfo->displayMode;
++   surface->planeIndex = pCreateInfo->planeIndex;
++   surface->planeStackIndex = pCreateInfo->planeStackIndex;
++   surface->transform = pCreateInfo->transform;
++   surface->globalAlpha = pCreateInfo->globalAlpha;
++   surface->alphaMode = pCreateInfo->alphaMode;
++   surface->imageExtent = pCreateInfo->imageExtent;
++
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++
++/* VK_EXT_direct_mode_display: nothing else uses the display. */
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_ReleaseDisplayEXT(VkPhysicalDevice physicalDevice, VkDisplayKHR display)
++{
++   return VK_SUCCESS;
++}
++
++/* ----- surfaces ---------------------------------------------------------- */
++
++/* At most this many images: the present queue holds them all. */
++#define WSI_QNX_MAX_IMAGES 64
++
++static const VkPresentModeKHR present_modes[] = {
++   VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
++};
++
++static const VkFormat formats[] = {
++   VK_FORMAT_B8G8R8A8_SRGB,
++   VK_FORMAT_B8G8R8A8_UNORM,
++   VK_FORMAT_R8G8B8A8_SRGB,
++   VK_FORMAT_R8G8B8A8_UNORM,
++};
++
++static uint32_t
++virtgpu_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_B8G8R8A8_SRGB:
++   case VK_FORMAT_B8G8R8A8_UNORM:
++      return VIRTGPU_QNX_FORMAT_B8G8R8X8;
++   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_R8G8B8A8_UNORM:
++      return VIRTGPU_QNX_FORMAT_R8G8B8X8;
++   default:
++      return 0;
++   }
++}
++
++static VkResult
++wsi_qnx_surface_get_support(VkIcdSurfaceBase *surface,
++                            struct wsi_device *wsi_device,
++                            uint32_t queueFamilyIndex, VkBool32 *pSupported)
++{
++   *pSupported = wsi_qnx_get(wsi_device)->fd >= 0;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_qnx_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
++                                  struct wsi_device *wsi_device,
++                                  const void *info_next,
++                                  VkSurfaceCapabilities2KHR *caps2)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)icd_surface;
++   VkSurfaceCapabilitiesKHR *caps = &caps2->surfaceCapabilities;
++
++   /* One shown, one queued, one to render to; two work too. */
++   caps->minImageCount = 2;
++   caps->maxImageCount = WSI_QNX_MAX_IMAGES;
++   caps->currentExtent = surface->imageExtent;
++   caps->minImageExtent = surface->imageExtent;
++   caps->maxImageExtent = surface->imageExtent;
++   caps->maxImageArrayLayers = 1;
++   caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++
++   VkImageUsageFlags usage = wsi_caps_get_image_usage();
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++   if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
++      usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++   caps->supportedUsageFlags = usage;
++
++   vk_foreach_struct(sType, ext, caps2->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR:
++         ((VkSurfaceProtectedCapabilitiesKHR *)ext)->supportsProtected = VK_FALSE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
++         VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = caps->minImageExtent;
++         scaling->maxScaledImageExtent = caps->maxImageExtent;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
++         /* FIFO and mailbox go together. */
++         VkSurfacePresentModeCompatibilityKHR *compat = ext;
++         if (!compat->pPresentModes) {
++            compat->presentModeCount = ARRAY_SIZE(present_modes);
++         } else {
++            compat->presentModeCount =
++               MIN2(compat->presentModeCount, ARRAY_SIZE(present_modes));
++            for (uint32_t i = 0; i < compat->presentModeCount; i++)
++               compat->pPresentModes[i] = present_modes[i];
++         }
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT: {
++         VkSwapchainFlagsSurfaceCapabilitiesEXT *flags = ext;
++         if (pdevice->supported_extensions.KHR_present_id2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
++         if (pdevice->supported_extensions.KHR_present_wait2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
++         if (pdevice->supported_extensions.KHR_swapchain_mutable_format)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
++         ((VkSurfaceCapabilitiesPresentId2KHR *)ext)->presentId2Supported = VK_TRUE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
++         ((VkSurfaceCapabilitiesPresentWait2KHR *)ext)->presentWait2Supported = VK_TRUE;
++         break;
++      default:
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++/* The scanout buffer's layout of a format: DRM fourcc, linear. */
++static uint32_t
++drm_fourcc(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_B8G8R8A8_SRGB:
++   case VK_FORMAT_B8G8R8A8_UNORM:
++      return DRM_FORMAT_XRGB8888;
++   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_R8G8B8A8_UNORM:
++      return DRM_FORMAT_XBGR8888;
++   default:
++      return 0;
++   }
++}
++
++/*
++ * The surface's formats, best first: those whose scanout buffers the host
++ * shows without copying them (when they cover the display, the host's
++ * display engine can take them as they are, with no compositing), in the
++ * host's order of preference, then the others.
++ */
++static uint32_t
++wsi_qnx_surface_formats(VkIcdSurfaceBase *icd_surface, VkFormat *out)
++{
++   const VkIcdSurfaceDisplay *surface = (const VkIcdSurfaceDisplay *)icd_surface;
++   const struct wsi_qnx_mode *mode = wsi_qnx_mode_from_handle(surface->displayMode);
++   struct wsi_qnx_connector *connector = mode->connector;
++   uint32_t rank[ARRAY_SIZE(formats)];
++   uint32_t count = 0;
++
++   mtx_lock(&connector->wsi->mutex);
++   wsi_qnx_update_locked(connector->wsi);
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
++      rank[i] = UINT32_MAX;
++      for (uint32_t j = 0; j < connector->scanout_formats.count; j++) {
++         const struct virtgpu_qnx_scanout_format *f =
++            &connector->scanout_formats.formats[j];
++         if (f->fourcc == drm_fourcc(formats[i]) && f->modifier == 0) {
++            rank[i] = j;
++            break;
++         }
++      }
++   }
++   mtx_unlock(&connector->wsi->mutex);
++
++   /* a stable sort by rank (formats it can't scan out last) */
++   uint32_t order[ARRAY_SIZE(formats)];
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
++      uint32_t j = i;
++      while (j > 0 && rank[order[j - 1]] > rank[i]) {
++         order[j] = order[j - 1];
++         j--;
++      }
++      order[j] = i;
++   }
++   for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++)
++      out[count++] = formats[order[i]];
++   return count;
++}
++
++static VkResult
++wsi_qnx_surface_get_formats(VkIcdSurfaceBase *surface,
++                            struct wsi_device *wsi_device,
++                            uint32_t *pSurfaceFormatCount,
++                            VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   VkFormat sorted[ARRAY_SIZE(formats)];
++   const uint32_t count = wsi_qnx_surface_formats(surface, sorted);
++   for (uint32_t i = 0; i < count; i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         f->format = sorted[i];
++         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_qnx_surface_get_formats2(VkIcdSurfaceBase *surface,
++                             struct wsi_device *wsi_device,
++                             const void *info_next,
++                             uint32_t *pSurfaceFormatCount,
++                             VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   VkFormat sorted[ARRAY_SIZE(formats)];
++   const uint32_t count = wsi_qnx_surface_formats(surface, sorted);
++   for (uint32_t i = 0; i < count; i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         f->surfaceFormat.format = sorted[i];
++         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_qnx_surface_get_present_modes(VkIcdSurfaceBase *surface,
++                                  struct wsi_device *wsi_device,
++                                  uint32_t *pPresentModeCount,
++                                  VkPresentModeKHR *pPresentModes)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes,
++                          pPresentModeCount);
++   for (uint32_t i = 0; i < ARRAY_SIZE(present_modes); i++) {
++      vk_outarray_append_typed(VkPresentModeKHR, &out, m) {
++         *m = present_modes[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_qnx_surface_get_present_rectangles(VkIcdSurfaceBase *icd_surface,
++                                       struct wsi_device *wsi_device,
++                                       uint32_t *pRectCount, VkRect2D *pRects)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)icd_surface;
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D){.extent = surface->imageExtent};
++   }
++   return vk_outarray_status(&out);
++}
++
++/* ----- swapchains -------------------------------------------------------- */
++
++enum wsi_qnx_image_state {
++   WSI_QNX_IMAGE_IDLE,      /* the application may acquire it */
++   WSI_QNX_IMAGE_ACQUIRED,  /* the application has it */
++   WSI_QNX_IMAGE_QUEUED,    /* presented, waiting to be flipped */
++   WSI_QNX_IMAGE_DISPLAYED, /* the device shows it */
++};
++
++/* A scanout buffer outside a swapchain: one a destroyed swapchain left on
++ * the display, for a newer swapchain to give up once it has replaced it
++ * there, or one in the pool, for a swapchain to come.
++ *
++ * Exportable memory is what costs when a swapchain is made (the host
++ * allocates and exports it, and makes a blob of it), and swapchains come
++ * and go with every change of mode, so their buffers are kept for the next:
++ * one as large or larger serves (rows need not fill it), and new ones have
++ * some room to grow into.
++ */
++struct wsi_qnx_buffer {
++   struct list_head link;
++   VkDevice device;
++   VkBuffer buffer;
++   VkDeviceMemory memory;
++   VkDeviceSize capacity;
++   VkAllocationCallbacks alloc;
++};
++
++/* How long a display must stay as it is, after swapchains for it were made
++ * in quick succession, for a swapchain to render to what it shows again
++ * (see wsi_qnx_surface_create_swapchain).  An application following a
++ * window being resized makes a swapchain every frame or two; one that
++ * changes modes now and then makes them seconds apart.
++ */
++#define WSI_QNX_SETTLE_NS (250ull * 1000 * 1000)
++
++/* At most this many buffers wait in the pool. */
++#define WSI_QNX_POOL_MAX 8
++
++struct wsi_qnx_image {
++   struct wsi_image base;
++   enum wsi_qnx_image_state state;
++   uint32_t blob;
++   uint64_t present_id;
++   uint64_t present_seq; /* connector's present_seq when presented */
++   VkDeviceSize capacity; /* of its scanout buffer */
++};
++
++struct wsi_qnx_swapchain {
++   struct wsi_swapchain base;
++   struct wsi_qnx_display *wsi;
++   struct wsi_qnx_connector *connector;
++   VkExtent2D extent;
++   uint32_t format;
++   uint64_t refresh_period_ns; /* of the mode, for hosts that do not pace */
++
++   mtx_t mutex;
++   struct u_cnd_monotonic cond;
++   thrd_t thread;
++   bool thread_started;
++   bool stop;
++   VkResult status;  /* VK_SUCCESS or a sticky error */
++   bool suboptimal;  /* the display prefers another size now */
++
++   /* presented images, in order */
++   uint32_t queue[WSI_QNX_MAX_IMAGES];
++   uint32_t queue_head;
++   uint32_t queue_count;
++
++   int displayed; /* the image the device shows, or -1 */
++   uint32_t wait_token; /* of the thread's flip waits */
++
++   /*
++    * Whether the application renders into what the device shows (images of
++    * a DRM format modifier the host scans out as it is), and the modifiers
++    * those may have, best first; else images are blitted to scanout buffers.
++    */
++   bool native;
++   /* blitted for now, as the display is changing: ask to be made again
++    * (VK_SUBOPTIMAL_KHR) once it has settled
++    */
++   bool native_later;
++   uint64_t created_ns;
++   uint32_t modifier_count;
++   uint64_t modifiers[VIRTGPU_QNX_MAX_SCANOUT_FORMATS];
++   uint64_t presented_id;
++   uint32_t display_generation;
++
++   /* in connector->chains; with retired, under wsi->mutex */
++   struct list_head link;
++   /* buffers of older swapchains still on the display */
++   struct list_head retired;
++
++   struct wsi_qnx_image images[0];
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_qnx_swapchain, base.base, VkSwapchainKHR,
++                               VK_OBJECT_TYPE_SWAPCHAIN_KHR)
++
++/* The memory the device shows an image from. */
++static VkDeviceMemory
++wsi_qnx_scanout_memory(const struct wsi_image *image)
++{
++   return image->blit.memory != VK_NULL_HANDLE ? image->blit.memory
++                                               : image->memory;
++}
++
++static struct wsi_image *
++wsi_qnx_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
++                                uint32_t image_index)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++   return &chain->images[image_index].base;
++}
++
++static void
++abs_timeout(uint64_t timeout_ns, struct timespec *ts)
++{
++   const int64_t abs = os_time_get_absolute_timeout(timeout_ns);
++   ts->tv_sec = abs / 1000000000;
++   ts->tv_nsec = abs % 1000000000;
++}
++
++static VkResult
++wsi_qnx_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                     const VkAcquireNextImageInfoKHR *info,
++                                     uint32_t *image_index)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++   struct timespec deadline;
++   const bool forever = info->timeout == UINT64_MAX;
++   if (!forever)
++      abs_timeout(info->timeout, &deadline);
++
++   mtx_lock(&chain->mutex);
++   VkResult result;
++   for (;;) {
++      if (chain->status != VK_SUCCESS) {
++         result = chain->status;
++         break;
++      }
++
++      /* the first idle image */
++      int found = -1;
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (chain->images[i].state == WSI_QNX_IMAGE_IDLE) {
++            found = i;
++            break;
++         }
++      }
++      if (found >= 0) {
++         chain->images[found].state = WSI_QNX_IMAGE_ACQUIRED;
++         *image_index = found;
++         result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
++         break;
++      }
++
++      if (!info->timeout) {
++         result = VK_NOT_READY;
++         break;
++      }
++      if (forever) {
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                           &deadline) == thrd_timedout) {
++         result = VK_TIMEOUT;
++         break;
++      }
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++static VkResult
++wsi_qnx_swapchain_release_images(struct wsi_swapchain *wsi_chain,
++                                 uint32_t count, const uint32_t *indices)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++   mtx_lock(&chain->mutex);
++   for (uint32_t i = 0; i < count; i++) {
++      if (chain->images[indices[i]].state == WSI_QNX_IMAGE_ACQUIRED)
++         chain->images[indices[i]].state = WSI_QNX_IMAGE_IDLE;
++   }
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->mutex);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_qnx_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
++                                uint32_t image_index, uint64_t present_id,
++                                const VkPresentRegionKHR *damage)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++   mtx_lock(&chain->mutex);
++   VkResult result = chain->status;
++   if (result == VK_SUCCESS) {
++      assert(chain->queue_count < ARRAY_SIZE(chain->queue));
++      struct wsi_qnx_image *image = &chain->images[image_index];
++      image->state = WSI_QNX_IMAGE_QUEUED;
++      image->present_id = present_id;
++      mtx_lock(&chain->wsi->mutex);
++      image->present_seq = ++chain->connector->present_seq;
++      mtx_unlock(&chain->wsi->mutex);
++      chain->queue[(chain->queue_head + chain->queue_count) %
++                   ARRAY_SIZE(chain->queue)] = image_index;
++      chain->queue_count++;
++      u_cnd_monotonic_broadcast(&chain->cond);
++      if (chain->suboptimal)
++         result = VK_SUBOPTIMAL_KHR;
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++static VkResult
++wsi_qnx_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
++                                   uint64_t present_id, uint64_t timeout)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++   struct timespec deadline;
++   const bool forever = timeout == UINT64_MAX;
++   if (!forever)
++      abs_timeout(timeout, &deadline);
++
++   mtx_lock(&chain->mutex);
++   VkResult result = VK_SUCCESS;
++   while (chain->presented_id < present_id) {
++      if (chain->status != VK_SUCCESS) {
++         result = chain->status;
++         break;
++      }
++      if (!timeout) {
++         result = VK_TIMEOUT;
++         break;
++      }
++      if (forever) {
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      } else if (u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                           &deadline) == thrd_timedout) {
++         result = chain->presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
++         break;
++      }
++   }
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++/* After a display change: whether the swapchain still fits the display. */
++static void
++wsi_qnx_swapchain_check_display(struct wsi_qnx_swapchain *chain)
++{
++   struct wsi_qnx_display *wsi = chain->wsi;
++   struct virtgpu_qnx_wait_display wait = {
++      .generation = chain->display_generation,
++      .timeout_ns = 0,
++   };
++   if (devctl(wsi->fd, DCMD_VIRTGPU_WAIT_DISPLAY, &wait, sizeof(wait), NULL))
++      return; /* no change */
++
++   mtx_lock(&wsi->mutex);
++   wsi_qnx_update_locked(wsi);
++   const struct wsi_qnx_connector *connector = chain->connector;
++   const bool connected = connector->connected;
++   const bool suboptimal =
++      !connector->info.mode_count ||
++      connector->info.modes[0].width != chain->extent.width ||
++      connector->info.modes[0].height != chain->extent.height;
++   const uint32_t generation = wsi->generation;
++   mtx_unlock(&wsi->mutex);
++
++   mtx_lock(&chain->mutex);
++   chain->display_generation = generation;
++   chain->suboptimal = suboptimal;
++   if (!connected && chain->status == VK_SUCCESS)
++      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
++   mtx_unlock(&chain->mutex);
++}
++
++static VkResult
++flip_error(int err)
++{
++   switch (err) {
++   case EBUSY: /* another process has the display */
++      return VK_ERROR_SURFACE_LOST_KHR;
++   case ENOMEM:
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   default:
++      return VK_ERROR_DEVICE_LOST;
++   }
++}
++
++static void
++wsi_qnx_buffer_free(const struct wsi_device *wsi_device,
++                    struct wsi_qnx_buffer *b)
++{
++   wsi_device->DestroyBuffer(b->device, b->buffer, &b->alloc);
++   wsi_device->FreeMemory(b->device, b->memory, &b->alloc);
++   VkAllocationCallbacks alloc = b->alloc;
++   vk_free(&alloc, b);
++}
++
++/* Puts buffers into the pool; those it has no room for go to *evicted, to
++ * free without the mutex.  Must hold the mutex.
++ */
++static void
++wsi_qnx_pool_put_locked(struct wsi_qnx_display *wsi, struct list_head *buffers,
++                        struct list_head *evicted)
++{
++   list_for_each_entry_safe(struct wsi_qnx_buffer, b, buffers, link) {
++      list_del(&b->link);
++      if (b->buffer == VK_NULL_HANDLE) {
++         /* the memory of an image: no other can use it */
++         list_addtail(&b->link, evicted);
++         continue;
++      }
++      list_addtail(&b->link, &wsi->pool);
++      wsi->pool_count++;
++   }
++   /* the oldest go first */
++   while (wsi->pool_count > WSI_QNX_POOL_MAX) {
++      struct wsi_qnx_buffer *old =
++         list_first_entry(&wsi->pool, struct wsi_qnx_buffer, link);
++      list_del(&old->link);
++      list_addtail(&old->link, evicted);
++      wsi->pool_count--;
++   }
++}
++
++static void
++wsi_qnx_pool_put(struct wsi_qnx_display *wsi,
++                 const struct wsi_device *wsi_device,
++                 struct list_head *buffers)
++{
++   struct list_head evicted;
++   list_inithead(&evicted);
++   mtx_lock(&wsi->mutex);
++   wsi_qnx_pool_put_locked(wsi, buffers, &evicted);
++   mtx_unlock(&wsi->mutex);
++   list_for_each_entry_safe(struct wsi_qnx_buffer, b, &evicted, link)
++      wsi_qnx_buffer_free(wsi_device, b);
++}
++
++/* The smallest buffer of the device in the pool that holds size, or NULL. */
++static struct wsi_qnx_buffer *
++wsi_qnx_pool_take(struct wsi_qnx_display *wsi, VkDevice device,
++                  VkDeviceSize size)
++{
++   struct wsi_qnx_buffer *best = NULL;
++   mtx_lock(&wsi->mutex);
++   list_for_each_entry(struct wsi_qnx_buffer, b, &wsi->pool, link) {
++      if (b->device == device && b->capacity >= size &&
++          (!best || b->capacity < best->capacity))
++         best = b;
++   }
++   if (best) {
++      list_del(&best->link);
++      wsi->pool_count--;
++   }
++   mtx_unlock(&wsi->mutex);
++   return best;
++}
++
++void
++wsi_display_release_device(struct wsi_device *wsi_device, VkDevice device)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_get(wsi_device);
++   if (!wsi)
++      return;
++
++   struct list_head doomed;
++   list_inithead(&doomed);
++   mtx_lock(&wsi->mutex);
++   list_for_each_entry_safe(struct wsi_qnx_buffer, b, &wsi->pool, link) {
++      if (b->device == device) {
++         list_del(&b->link);
++         list_addtail(&b->link, &doomed);
++         wsi->pool_count--;
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++   list_for_each_entry_safe(struct wsi_qnx_buffer, b, &doomed, link)
++      wsi_qnx_buffer_free(wsi_device, b);
++}
++
++/* Gives up the buffers older swapchains left on the display, to the pool:
++ * all, or those the display no longer shows.
++ */
++static void
++wsi_qnx_swapchain_free_retired(struct wsi_qnx_swapchain *chain, bool all)
++{
++   struct list_head done;
++   list_inithead(&done);
++
++   mtx_lock(&chain->wsi->mutex);
++   list_for_each_entry_safe(struct wsi_qnx_buffer, r, &chain->retired, link) {
++      if (all || r->memory != chain->connector->shown) {
++         if (r->memory == chain->connector->shown)
++            chain->connector->shown = VK_NULL_HANDLE;
++         list_del(&r->link);
++         list_addtail(&r->link, &done);
++      }
++   }
++   mtx_unlock(&chain->wsi->mutex);
++
++   wsi_qnx_pool_put(chain->wsi, chain->base.wsi, &done);
++}
++
++static int
++wsi_qnx_present_thread(void *data)
++{
++   struct wsi_qnx_swapchain *chain = data;
++   const int fd = chain->wsi->fd;
++   uint64_t last_drawn_ns = 0;
++
++   u_thread_setname("wsi present");
++
++   mtx_lock(&chain->mutex);
++   for (;;) {
++      while (!chain->stop && !chain->queue_count)
++         u_cnd_monotonic_wait(&chain->cond, &chain->mutex);
++      if (chain->stop)
++         break;
++
++      /* FIFO shows every image in turn; mailbox only the newest, and the
++       * ones it replaces are free again.
++       */
++      if (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
++         while (chain->queue_count > 1) {
++            chain->images[chain->queue[chain->queue_head]].state =
++               WSI_QNX_IMAGE_IDLE;
++            chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
++            chain->queue_count--;
++         }
++         u_cnd_monotonic_broadcast(&chain->cond);
++      }
++      const uint32_t index = chain->queue[chain->queue_head];
++      chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
++      chain->queue_count--;
++      struct wsi_qnx_image *image = &chain->images[index];
++      mtx_unlock(&chain->mutex);
++
++      /* The blit to the scanout buffer must be done. */
++      VkResult result =
++         chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[index], VK_TRUE,
++                                        UINT64_MAX);
++
++      struct virtgpu_qnx_flip flip = {
++         .scanout = chain->connector->scanout,
++         .handle = image->blob,
++         .format = chain->format,
++         .width = chain->extent.width,
++         .height = chain->extent.height,
++         .stride = image->base.row_pitches[0],
++         .offset = image->base.offsets[0],
++         .modifier = chain->native ? image->base.drm_modifier : 0,
++      };
++      int err = 0;
++      bool stale = false;
++      if (result == VK_SUCCESS) {
++         /* A later present (of a newer swapchain) went first: this one is
++          * replaced already, and must not show over it.
++          */
++         mtx_lock(&chain->wsi->mutex);
++         stale = image->present_seq < chain->connector->flipped_seq;
++         if (!stale) {
++            chain->connector->flipped_seq = image->present_seq;
++            err = devctl(fd, DCMD_VIRTGPU_FLIP, &flip, sizeof(flip), NULL);
++         }
++         mtx_unlock(&chain->wsi->mutex);
++      }
++
++      mtx_lock(&chain->mutex);
++      if (stale) {
++         image->state = WSI_QNX_IMAGE_IDLE;
++         if (image->present_id > chain->presented_id)
++            chain->presented_id = image->present_id;
++         u_cnd_monotonic_broadcast(&chain->cond);
++         continue;
++      }
++      if (result != VK_SUCCESS || err) {
++         chain->status = result != VK_SUCCESS ? result : flip_error(err);
++         image->state = WSI_QNX_IMAGE_IDLE;
++         u_cnd_monotonic_broadcast(&chain->cond);
++         continue;
++      }
++      /* The device shows the new image.  The host may still be reading the
++       * one before until it has drawn the new one.
++       */
++      const int previous = chain->displayed != (int)index ? chain->displayed : -1;
++      image->state = WSI_QNX_IMAGE_DISPLAYED;
++      chain->displayed = index;
++      mtx_unlock(&chain->mutex);
++
++      mtx_lock(&chain->wsi->mutex);
++      chain->connector->shown = wsi_qnx_scanout_memory(&image->base);
++      mtx_unlock(&chain->wsi->mutex);
++
++      /* Wait for the host to draw it: the vblank.  Check for a stop every
++       * so often (hosts give up on a frame after 100 ms anyway).
++       */
++      for (;;) {
++         struct virtgpu_qnx_wait_flip wait = {
++            .scanout = flip.scanout,
++            .token = chain->wait_token,
++            .seq = flip.seq,
++            .timeout_ns = 200000000,
++         };
++         err = devctl(fd, DCMD_VIRTGPU_WAIT_FLIP, &wait, sizeof(wait), NULL);
++         if (p_atomic_read(&chain->stop))
++            break;
++         if (err == EINTR)
++            continue; /* a signal */
++         if (err != ETIMEDOUT)
++            break;
++      }
++      if (p_atomic_read(&chain->stop)) {
++         mtx_lock(&chain->mutex);
++         break;
++      }
++
++      /* Hosts that report draws pace this thread to their window, whatever
++       * rate it has.  Others complete flips at once: vblanks of the mode come
++       * no faster than its refresh rate, so a completion well before the
++       * next one waits for it.  (Hosts that pace have some jitter, but no
++       * eighth of a period.)
++       */
++      uint64_t now = os_time_get_nano();
++      const uint64_t period = chain->refresh_period_ns;
++      if (last_drawn_ns && now - last_drawn_ns < period - period / 8) {
++         /* a wait the swapchain's destruction ends */
++         const uint64_t vblank = last_drawn_ns + period;
++         const struct timespec until = {
++            .tv_sec = vblank / 1000000000,
++            .tv_nsec = vblank % 1000000000,
++         };
++         mtx_lock(&chain->mutex);
++         while (!chain->stop && os_time_get_nano() < vblank &&
++                u_cnd_monotonic_timedwait(&chain->cond, &chain->mutex,
++                                          &until) != thrd_timedout)
++            ;
++         const bool stop = chain->stop;
++         mtx_unlock(&chain->mutex);
++         if (stop) {
++            mtx_lock(&chain->mutex);
++            break;
++         }
++         now = vblank;
++      }
++      last_drawn_ns = now;
++
++      /* What the new image replaced is free now. */
++      wsi_qnx_swapchain_free_retired(chain, false);
++
++      wsi_qnx_swapchain_check_display(chain);
++
++      /* Settled: a swapchain that renders to what the display shows would
++       * do better now.
++       */
++      if (chain->native_later &&
++          os_time_get_nano() - chain->created_ns >= WSI_QNX_SETTLE_NS) {
++         mtx_lock(&chain->wsi->mutex);
++         const bool newest =
++            chain->connector->last_chain_ns == chain->created_ns;
++         mtx_unlock(&chain->wsi->mutex);
++         mtx_lock(&chain->mutex);
++         if (newest)
++            chain->suboptimal = true;
++         chain->native_later = false;
++         mtx_unlock(&chain->mutex);
++      }
++
++      mtx_lock(&chain->mutex);
++      if (previous >= 0)
++         chain->images[previous].state = WSI_QNX_IMAGE_IDLE;
++      if (err && err != ETIMEDOUT && err != EINTR && chain->status == VK_SUCCESS)
++         chain->status = flip_error(err);
++      if (image->present_id > chain->presented_id)
++         chain->presented_id = image->present_id;
++      u_cnd_monotonic_broadcast(&chain->cond);
++   }
++   mtx_unlock(&chain->mutex);
++   return 0;
++}
++
++static VkResult
++wsi_qnx_swapchain_destroy(struct wsi_swapchain *wsi_chain,
++                          const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_qnx_swapchain *chain = (struct wsi_qnx_swapchain *)wsi_chain;
++
++   if (chain->thread_started) {
++      mtx_lock(&chain->mutex);
++      chain->stop = true;
++      u_cnd_monotonic_broadcast(&chain->cond);
++      mtx_unlock(&chain->mutex);
++      /* Nothing waits for its last flip to be drawn any more. */
++      struct virtgpu_qnx_handle cancel = {.handle = chain->wait_token};
++      devctl(chain->wsi->fd, DCMD_VIRTGPU_CANCEL_WAIT, &cancel, sizeof(cancel),
++             NULL);
++      thrd_join(chain->thread, NULL);
++   }
++
++   /* Blits may still be in flight. */
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->base.fences[i] != VK_NULL_HANDLE) {
++         chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[i], VK_TRUE,
++                                        UINT64_MAX);
++      }
++   }
++
++   /*
++    * Images still marked displayed may be on screen: the one flipped last,
++    * and the one before it if the flip's draw (which frees it) didn't come
++    * before the thread stopped.  Closing a blob the device shows turns the
++    * display off.  A newer swapchain of the device on the same display (an
++    * application following a change of mode makes it before destroying
++    * this one) keeps them, and the buffers this one kept for the same
++    * reason, until it has replaced them on screen: it gives them up once
++    * its own flip is drawn, when the host has let go of everything else.
++    * Without one they are closed.  The others go to the pool, for the next
++    * swapchain.
++    */
++   struct wsi_qnx_display *wsi = chain->wsi;
++   struct wsi_qnx_connector *connector = chain->connector;
++   struct list_head kept, idle;
++   list_inithead(&kept);
++   list_inithead(&idle);
++   bool any_displayed = false;
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].state == WSI_QNX_IMAGE_DISPLAYED)
++         any_displayed = true;
++   }
++
++   mtx_lock(&wsi->mutex);
++   list_del(&chain->link);
++   struct wsi_qnx_swapchain *successor = NULL;
++   list_for_each_entry(struct wsi_qnx_swapchain, other, &connector->chains, link) {
++      if (other->base.device == chain->base.device) {
++         successor = other;
++         break;
++      }
++   }
++   if (!successor && any_displayed) {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (wsi_qnx_scanout_memory(&chain->images[i].base) == connector->shown)
++            connector->shown = VK_NULL_HANDLE;
++      }
++   }
++   mtx_unlock(&wsi->mutex);
++
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      struct wsi_qnx_image *image = &chain->images[i];
++      const bool displayed = image->state == WSI_QNX_IMAGE_DISPLAYED;
++      if (displayed && !successor)
++         continue; /* closed below */
++      if (!displayed && chain->native)
++         continue; /* destroyed below: its memory serves no other image */
++      if (wsi_qnx_scanout_memory(&image->base) == VK_NULL_HANDLE)
++         continue;
++
++      struct wsi_qnx_buffer *b =
++         vk_alloc(&chain->base.alloc, sizeof(*b), 8,
++                  VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++      if (!b)
++         continue; /* then it is closed below, which is safe if dim */
++      *b = (struct wsi_qnx_buffer){
++         .device = chain->base.device,
++         .alloc = chain->base.alloc,
++      };
++      if (chain->native) {
++         /* the image goes, its memory stays (and won't be pooled) */
++         b->memory = image->base.memory;
++         image->base.memory = VK_NULL_HANDLE;
++      } else {
++         b->buffer = image->base.blit.buffer;
++         b->memory = image->base.blit.memory;
++         b->capacity = image->capacity;
++         image->base.blit.buffer = VK_NULL_HANDLE;
++         image->base.blit.memory = VK_NULL_HANDLE;
++      }
++      list_addtail(&b->link, displayed ? &kept : &idle);
++   }
++
++   mtx_lock(&wsi->mutex);
++   if (successor) {
++      list_splicetail(&kept, &successor->retired);
++      list_splicetail(&chain->retired, &successor->retired);
++      list_inithead(&chain->retired);
++   }
++   mtx_unlock(&wsi->mutex);
++   wsi_qnx_swapchain_free_retired(chain, true);
++
++   wsi_qnx_pool_put(wsi, chain->base.wsi, &idle);
++
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].base.image != VK_NULL_HANDLE)
++         wsi_destroy_image(&chain->base, &chain->images[i].base);
++   }
++
++   u_cnd_monotonic_destroy(&chain->cond);
++   mtx_destroy(&chain->mutex);
++   wsi_swapchain_finish(&chain->base);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++/*
++ * The command buffers presenting an image the device shows as it is runs
++ * (for each queue family): a release to the foreign queue, the display, so
++ * that what the application rendered is all in memory, not partly in the
++ * GPU's caches, when the display engine reads it.  (The blit path's copy
++ * ends the same way.)
++ */
++static VkResult
++wsi_qnx_finish_native_image(const struct wsi_swapchain *chain,
++                            const struct wsi_image_info *info,
++                            struct wsi_image *image)
++{
++   const struct wsi_device *wsi = chain->wsi;
++   const uint32_t count = chain->blit.queue ? 1 : wsi->queue_family_count;
++   VkResult result;
++
++   image->blit.cmd_buffers =
++      vk_zalloc(&chain->alloc, sizeof(VkCommandBuffer) * count, 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!image->blit.cmd_buffers)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (!chain->cmd_pools[i])
++         continue;
++      const VkCommandBufferAllocateInfo alloc_info = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++         .commandPool = chain->cmd_pools[i],
++         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++         .commandBufferCount = 1,
++      };
++      result = wsi->AllocateCommandBuffers(chain->device, &alloc_info,
++                                           &image->blit.cmd_buffers[i]);
++      if (result != VK_SUCCESS)
++         return result;
++
++      VkCommandBuffer cmd = image->blit.cmd_buffers[i];
++      const VkCommandBufferBeginInfo begin = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++      };
++      wsi->BeginCommandBuffer(cmd, &begin);
++      const bool exclusive =
++         info->create.sharingMode == VK_SHARING_MODE_EXCLUSIVE;
++      const uint32_t family =
++         chain->blit.queue ? chain->blit.queue->queue_family_index : i;
++      const VkImageMemoryBarrier release = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++         .dstAccessMask = 0,
++         .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .srcQueueFamilyIndex =
++            exclusive ? family : VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex =
++            exclusive ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
++         .image = image->image,
++         .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .levelCount = 1,
++            .layerCount = 1,
++         },
++      };
++      wsi->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL,
++                              0, NULL, 1, &release);
++      result = wsi->EndCommandBuffer(cmd);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++/* Memory for an image the device shows as it is: exportable, dedicated. */
++static VkResult
++wsi_qnx_create_native_mem(const struct wsi_swapchain *wsi_chain,
++                          const struct wsi_image_info *info,
++                          struct wsi_image *image)
++{
++   const struct wsi_device *wsi = wsi_chain->wsi;
++   const VkDevice device = wsi_chain->device;
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(device, image->image, &reqs);
++   const VkExportMemoryAllocateInfo export = {
++      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .pNext = &export,
++      .image = image->image,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &dedicated,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex =
++         info->select_image_memory_type(wsi, reqs.memoryTypeBits),
++   };
++   VkResult result = wsi->AllocateMemory(device, &memory_info,
++                                         &wsi_chain->alloc, &image->memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkImageDrmFormatModifierPropertiesEXT modifier = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++   };
++   result = wsi->GetImageDrmFormatModifierPropertiesEXT(device, image->image,
++                                                        &modifier);
++   if (result != VK_SUCCESS)
++      return result;
++   VkSubresourceLayout layout;
++   wsi->GetImageSubresourceLayout(device, image->image,
++                                  &(VkImageSubresource){
++                                     .aspectMask =
++                                        VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++                                  },
++                                  &layout);
++   image->drm_modifier = modifier.drmFormatModifier;
++   image->num_planes = 1;
++   image->sizes[0] = reqs.size;
++   image->row_pitches[0] = layout.rowPitch;
++   image->offsets[0] = layout.offset;
++   return VK_SUCCESS;
++}
++
++/*
++ * The DRM format modifiers images of the swapchain could have so that the
++ * host shows them as they are: those its display takes (scanout_formats),
++ * in its order, that the device renders to as the swapchain is used, in a
++ * single plane, and exports.  Linear doesn't count: rendering to it costs
++ * more than the blit it would save.
++ */
++static uint32_t
++wsi_qnx_native_modifiers(const struct wsi_device *wsi_device,
++                         const struct wsi_qnx_connector *connector,
++                         const VkSwapchainCreateInfoKHR *pCreateInfo,
++                         const struct wsi_image_info *info,
++                         uint64_t *out)
++{
++   const uint32_t fourcc = drm_fourcc(pCreateInfo->imageFormat);
++   if (!fourcc || !wsi_device->GetImageDrmFormatModifierPropertiesEXT)
++      return 0;
++
++   VkDrmFormatModifierPropertiesEXT props[64];
++   VkDrmFormatModifierPropertiesListEXT list = {
++      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++      .drmFormatModifierCount = ARRAY_SIZE(props),
++      .pDrmFormatModifierProperties = props,
++   };
++   VkFormatProperties2 format_props = {
++      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++      .pNext = &list,
++   };
++   wsi_device->GetPhysicalDeviceFormatProperties2(
++      wsi_device->pdevice, pCreateInfo->imageFormat, &format_props);
++
++   VkFormatFeatureFlags needed = 0;
++   const VkImageUsageFlags usage = info->create.usage;
++   if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
++      needed |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
++   if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
++      needed |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++   if (usage & VK_IMAGE_USAGE_SAMPLED_BIT)
++      needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++   if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
++      needed |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
++   if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++      needed |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++
++   uint32_t count = 0;
++   for (uint32_t i = 0; i < connector->scanout_formats.count; i++) {
++      const struct virtgpu_qnx_scanout_format *f =
++         &connector->scanout_formats.formats[i];
++      if (f->fourcc != fourcc || f->modifier == 0 /* linear */)
++         continue;
++
++      const VkDrmFormatModifierPropertiesEXT *p = NULL;
++      for (uint32_t j = 0; j < MIN2(list.drmFormatModifierCount,
++                                    ARRAY_SIZE(props)); j++) {
++         if (props[j].drmFormatModifier == f->modifier)
++            p = &props[j];
++      }
++      if (!p || p->drmFormatModifierPlaneCount != 1 ||
++          (p->drmFormatModifierTilingFeatures & needed) != needed)
++         continue;
++
++      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
++         .sType =
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++         .drmFormatModifier = f->modifier,
++         .sharingMode = info->create.sharingMode,
++         .queueFamilyIndexCount = info->create.queueFamilyIndexCount,
++         .pQueueFamilyIndices = info->create.pQueueFamilyIndices,
++      };
++      const VkPhysicalDeviceExternalImageFormatInfo external_info = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++         .pNext = &modifier_info,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      };
++      const VkPhysicalDeviceImageFormatInfo2 format_info = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++         .pNext = &external_info,
++         .format = pCreateInfo->imageFormat,
++         .type = VK_IMAGE_TYPE_2D,
++         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++         .usage = usage,
++         .flags = info->create.flags,
++      };
++      VkExternalImageFormatProperties external_props = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++      };
++      VkImageFormatProperties2 image_props = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++         .pNext = &external_props,
++      };
++      if (wsi_device->GetPhysicalDeviceImageFormatProperties2(
++             wsi_device->pdevice, &format_info, &image_props) != VK_SUCCESS)
++         continue;
++      const VkExtent3D max = image_props.imageFormatProperties.maxExtent;
++      if (!(external_props.externalMemoryProperties.externalMemoryFeatures &
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
++          max.width < pCreateInfo->imageExtent.width ||
++          max.height < pCreateInfo->imageExtent.height)
++         continue;
++
++      out[count++] = f->modifier;
++   }
++   return count;
++}
++
++static VkResult
++wsi_qnx_create_image_mem(const struct wsi_swapchain *wsi_chain,
++                         const struct wsi_image_info *info,
++                         struct wsi_image *image)
++{
++   const struct wsi_qnx_swapchain *chain =
++      container_of(wsi_chain, const struct wsi_qnx_swapchain, base);
++   struct wsi_qnx_image *qimage = container_of(image, struct wsi_qnx_image, base);
++   const struct wsi_device *wsi = wsi_chain->wsi;
++   VkResult result;
++
++   struct wsi_qnx_buffer *b =
++      wsi_qnx_pool_take(chain->wsi, wsi_chain->device, info->linear_size);
++   if (!b) {
++      /* a new one, with room to grow into */
++      struct wsi_image_info grown = *info;
++      grown.linear_size = align64(info->linear_size + info->linear_size / 4,
++                                  1 << 20);
++      result = wsi_create_buffer_blit_context(
++         wsi_chain, &grown, image, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++      image->sizes[0] = info->linear_size;
++      qimage->capacity = grown.linear_size;
++      return result;
++   }
++
++   /* one from the pool, and memory for the image to render to */
++   image->blit.buffer = b->buffer;
++   image->blit.memory = b->memory;
++   image->blit.to_foreign_queue = true;
++   qimage->capacity = b->capacity;
++   vk_free(&b->alloc, b);
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(wsi_chain->device, image->image, &reqs);
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = image->image,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &dedicated,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex =
++         info->select_image_memory_type(wsi, reqs.memoryTypeBits),
++   };
++   result = wsi->AllocateMemory(wsi_chain->device, &memory_info,
++                                &wsi_chain->alloc, &image->memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   image->num_planes = 1;
++   image->sizes[0] = info->linear_size;
++   image->row_pitches[0] = info->linear_stride;
++   image->offsets[0] = 0;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_qnx_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                                 VkDevice device,
++                                 struct wsi_device *wsi_device,
++                                 const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                 const VkAllocationCallbacks *pAllocator,
++                                 struct wsi_swapchain **swapchain_out)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)icd_surface;
++   struct wsi_qnx_display *wsi = wsi_qnx_get(wsi_device);
++   struct wsi_qnx_mode *mode = wsi_qnx_mode_from_handle(surface->displayMode);
++   VkResult result;
++
++   if (wsi->fd < 0 || !wsi_device->get_virtgpu_blob)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   const uint32_t format = virtgpu_format(pCreateInfo->imageFormat);
++   if (!format)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   const uint32_t num_images = pCreateInfo->minImageCount;
++   struct wsi_qnx_swapchain *chain =
++      vk_zalloc(pAllocator, sizeof(*chain) + num_images * sizeof(chain->images[0]),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* Images are rendered optimal and blitted to a linear buffer (the CPU
++    * image path does that); the buffer is device memory the host can
++    * export, rather than mapped memory.
++    */
++   const struct wsi_cpu_image_params image_params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo,
++                               &image_params.base, pAllocator);
++   if (result != VK_SUCCESS) {
++      vk_free(pAllocator, chain);
++      return result;
++   }
++   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT) {
++      wsi_swapchain_finish(&chain->base);
++      vk_free(pAllocator, chain);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   /* Hosts import the buffer as a linear texture: keep rows aligned the
++    * way GPUs want them for that.
++    */
++   struct wsi_image_info *info = &chain->base.image_info;
++   const uint32_t cpp = vk_format_get_blocksize(pCreateInfo->imageFormat);
++   info->linear_stride = align(pCreateInfo->imageExtent.width * cpp, 256);
++   info->linear_stride =
++      align(info->linear_stride, wsi_device->optimalBufferCopyRowPitchAlignment);
++   info->linear_size = align64(
++      (uint64_t)info->linear_stride * pCreateInfo->imageExtent.height, 4096);
++   info->create_mem = wsi_qnx_create_image_mem;
++   info->select_blit_dst_memory_type = wsi_select_device_memory_type;
++
++   /*
++    * Better: render straight into what the device shows, if the host can
++    * show images of a layout the device renders to as they are; then
++    * nothing is copied between the application's rendering and the
++    * display engine.  MESA_VK_WSI_DEBUG=buffer always blits.
++    */
++   mtx_lock(&wsi->mutex);
++   wsi_qnx_update_locked(wsi);
++   chain->modifier_count =
++      (WSI_DEBUG & WSI_DEBUG_BUFFER)
++         ? 0
++         : wsi_qnx_native_modifiers(wsi_device, mode->connector, pCreateInfo,
++                                    info, chain->modifiers);
++   /*
++    * Such images can't come from the pool, which makes the swapchain take
++    * longer to make (the host allocates and exports their memory); while
++    * the display changes (a swapchain comes soon after another, as when the
++    * host window is resized), blit from pooled buffers instead, and go back
++    * once it has settled.
++    */
++   chain->created_ns = os_time_get_nano();
++   if (chain->modifier_count && mode->connector->last_chain_ns &&
++       chain->created_ns - mode->connector->last_chain_ns <
++          WSI_QNX_SETTLE_NS) {
++      chain->modifier_count = 0;
++      chain->native_later = true;
++   }
++   mode->connector->last_chain_ns = chain->created_ns;
++   mtx_unlock(&wsi->mutex);
++   if (chain->modifier_count) {
++      wsi_destroy_image_info(&chain->base, info);
++      /* (still "blitting": presents run wsi_qnx_finish_native_image()'s
++       * command buffers)
++       */
++      result = wsi_configure_image(&chain->base, pCreateInfo,
++                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++                                   info);
++      if (result != VK_SUCCESS) {
++         wsi_swapchain_finish(&chain->base);
++         vk_free(pAllocator, chain);
++         return result;
++      }
++      info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++      /* the info owns the list (wsi_destroy_image_info() frees it) */
++      uint64_t *modifiers =
++         vk_alloc(&chain->base.alloc, chain->modifier_count * sizeof(uint64_t),
++                  8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!modifiers) {
++         wsi_swapchain_finish(&chain->base);
++         vk_free(pAllocator, chain);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      memcpy(modifiers, chain->modifiers,
++             chain->modifier_count * sizeof(uint64_t));
++      info->drm_mod_list = (VkImageDrmFormatModifierListCreateInfoEXT){
++         .sType =
++            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++         .drmFormatModifierCount = chain->modifier_count,
++         .pDrmFormatModifiers = modifiers,
++      };
++      __vk_append_struct(&info->create, &info->drm_mod_list);
++      info->create_mem = wsi_qnx_create_native_mem;
++      info->select_image_memory_type = wsi_select_device_memory_type;
++      info->finish_create = wsi_qnx_finish_native_image;
++      chain->native = true;
++   }
++
++   chain->base.destroy = wsi_qnx_swapchain_destroy;
++   chain->base.get_wsi_image = wsi_qnx_swapchain_get_wsi_image;
++   chain->base.acquire_next_image = wsi_qnx_swapchain_acquire_next_image;
++   chain->base.release_images = wsi_qnx_swapchain_release_images;
++   chain->base.queue_present = wsi_qnx_swapchain_queue_present;
++   chain->base.wait_for_present = wsi_qnx_swapchain_wait_for_present;
++   chain->base.wait_for_present2 = wsi_qnx_swapchain_wait_for_present;
++   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.image_count = num_images;
++
++   chain->wsi = wsi;
++   chain->connector = mode->connector;
++   chain->extent = pCreateInfo->imageExtent;
++   chain->format = format;
++   chain->refresh_period_ns =
++      mode->refresh_mhz ? 1000000000000ull / mode->refresh_mhz : 16666667;
++   chain->displayed = -1;
++   static uint32_t wait_tokens;
++   chain->wait_token = p_atomic_inc_return(&wait_tokens);
++   if (!chain->wait_token)
++      chain->wait_token = p_atomic_inc_return(&wait_tokens);
++   list_inithead(&chain->retired);
++   list_inithead(&chain->link);
++   mtx_lock(&wsi->mutex);
++   chain->display_generation = wsi->generation;
++   mtx_unlock(&wsi->mutex);
++   mtx_init(&chain->mutex, mtx_plain);
++   u_cnd_monotonic_init(&chain->cond);
++
++   uint32_t created = 0;
++   for (; created < num_images; created++) {
++      struct wsi_qnx_image *image = &chain->images[created];
++      result = wsi_create_image(&chain->base, &chain->base.image_info,
++                                &image->base);
++      if (result != VK_SUCCESS)
++         goto fail;
++      image->blob = wsi_device->get_virtgpu_blob(
++         device, wsi_qnx_scanout_memory(&image->base));
++      if (!image->blob) {
++         created++;
++         result = VK_ERROR_INITIALIZATION_FAILED;
++         goto fail;
++      }
++      image->state = WSI_QNX_IMAGE_IDLE;
++   }
++
++   if (thrd_create(&chain->thread, wsi_qnx_present_thread, chain) !=
++       thrd_success) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail;
++   }
++   chain->thread_started = true;
++
++   mtx_lock(&wsi->mutex);
++   list_addtail(&chain->link, &chain->connector->chains);
++   mtx_unlock(&wsi->mutex);
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++
++fail:
++   for (uint32_t i = 0; i < created; i++)
++      wsi_destroy_image(&chain->base, &chain->images[i].base);
++   u_cnd_monotonic_destroy(&chain->cond);
++   mtx_destroy(&chain->mutex);
++   wsi_swapchain_finish(&chain->base);
++   vk_free(pAllocator, chain);
++   return result;
++}
++
++/* ----- the platform ------------------------------------------------------ */
++
++VkResult
++wsi_display_init_wsi(struct wsi_device *wsi_device,
++                     const VkAllocationCallbacks *alloc, int display_fd)
++{
++   struct wsi_qnx_display *wsi =
++      vk_zalloc(alloc, sizeof(*wsi), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!wsi)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   wsi->alloc = alloc;
++   wsi->fd = display_fd;
++   mtx_init(&wsi->mutex, mtx_plain);
++   for (uint32_t i = 0; i < VIRTGPU_QNX_MAX_SCANOUTS; i++) {
++      wsi->connectors[i].wsi = wsi;
++      wsi->connectors[i].scanout = i;
++      list_inithead(&wsi->connectors[i].modes);
++      list_inithead(&wsi->connectors[i].chains);
++   }
++   list_inithead(&wsi->pool);
++
++   wsi->base.get_support = wsi_qnx_surface_get_support;
++   wsi->base.get_capabilities2 = wsi_qnx_surface_get_capabilities2;
++   wsi->base.get_formats = wsi_qnx_surface_get_formats;
++   wsi->base.get_formats2 = wsi_qnx_surface_get_formats2;
++   wsi->base.get_present_modes = wsi_qnx_surface_get_present_modes;
++   wsi->base.get_present_rectangles = wsi_qnx_surface_get_present_rectangles;
++   wsi->base.create_swapchain = wsi_qnx_surface_create_swapchain;
++
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = &wsi->base;
++   return VK_SUCCESS;
++}
++
++void
++wsi_display_finish_wsi(struct wsi_device *wsi_device,
++                       const VkAllocationCallbacks *alloc)
++{
++   struct wsi_qnx_display *wsi = wsi_qnx_get(wsi_device);
++   if (!wsi)
++      return;
++
++   for (uint32_t i = 0; i < VIRTGPU_QNX_MAX_SCANOUTS; i++) {
++      list_for_each_entry_safe(struct wsi_qnx_mode, mode,
++                               &wsi->connectors[i].modes, link)
++         vk_free(alloc, mode);
++   }
++   mtx_destroy(&wsi->mutex);
++   vk_free(alloc, wsi);
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = NULL;
++}

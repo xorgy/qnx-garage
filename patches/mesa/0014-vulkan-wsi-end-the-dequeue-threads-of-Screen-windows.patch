@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:36:41 -0500
+Subject: [PATCH] vulkan/wsi: end the dequeue threads of Screen windows
+
+A swapchain whose window another takes over leaves its dequeue thread
+waiting in Screen, until the new one posts or destroys the buffers.  If
+making the new one failed before it had the buffers, nothing did either,
+and the thread stayed; destroy the buffers then.
+
+Such a thread could also still be on its way out when the instance was
+destroyed, and use freed memory, or code that the loader had unloaded.
+Count them, and wait for them (up to a second, then keep what they use)
+before the WSI goes.
+
+diff --git a/src/vulkan/wsi/wsi_common_qnx_screen.c b/src/vulkan/wsi/wsi_common_qnx_screen.c
+index a28a7e22f02..17f5fce03b9 100644
+--- a/src/vulkan/wsi/wsi_common_qnx_screen.c
++++ b/src/vulkan/wsi/wsi_common_qnx_screen.c
+@@ -109,6 +109,10 @@ struct wsi_screen {
+    /* each window's swapchain (the one that has its buffers), under mutex */
+    mtx_t mutex;
+    struct list_head chains;
++   /* dequeue threads on their own (dequeue_detached), which must end before
++    * the driver can be unloaded, under mutex
++    */
++   uint32_t detached;
+ 
+    /* devg-virtgpu, if Screen's displays are its (what the host scans out
+     * directly), under mutex: -1 if not, -2 until opened.  The driver's own
+@@ -458,7 +462,9 @@ struct wsi_screen_swapchain {
+     * the window's buffers over (it ends at the window's next post), ends
+     * on its own; if the swapchain is destroyed first, it frees it.
+     */
+-   bool dequeue_detached, dequeue_exited, orphaned;
++   bool dequeue_detached; /* under wsi->mutex, as dequeue_ending */
++   bool dequeue_ending;   /* it can't be detached any more */
++   bool dequeue_exited, orphaned;
+    VkAllocationCallbacks alloc; /* for the dequeue thread to free it */
+    VkResult status;    /* VK_SUCCESS, or what acquires and presents return */
+    bool suboptimal;    /* the window has another size now, or a better
+@@ -878,6 +884,15 @@ wsi_screen_dequeue_thread(void *data)
+       }
+       wsi_screen_image_back(chain, buffer);
+    }
++   mtx_unlock(&chain->mutex);
++
++   struct wsi_screen *wsi = chain->wsi;
++   mtx_lock(&wsi->mutex);
++   chain->dequeue_ending = true;
++   const bool detached = chain->dequeue_detached;
++   mtx_unlock(&wsi->mutex);
++
++   mtx_lock(&chain->mutex);
+    chain->dequeue_exited = true;
+    const bool orphaned = chain->orphaned;
+    mtx_unlock(&chain->mutex);
+@@ -888,6 +903,11 @@ wsi_screen_dequeue_thread(void *data)
+       const VkAllocationCallbacks alloc = chain->alloc;
+       vk_free(&alloc, chain);
+    }
++   if (detached) {
++      mtx_lock(&wsi->mutex);
++      wsi->detached--;
++      mtx_unlock(&wsi->mutex);
++   }
+    return 0;
+ }
+ 
+@@ -921,16 +941,20 @@ wsi_screen_swapchain_stop(struct wsi_screen_swapchain *chain, VkResult status,
+    const bool has_buffers = chain->has_buffers;
+    chain->has_buffers = false;
+    list_delinit(&chain->link);
++   const bool detach = chain->dequeue_started && has_buffers && hand_over &&
++                       dequeue_waits && !chain->dequeue_ending;
++   if (detach) {
++      chain->dequeue_detached = true;
++      chain->wsi->detached++;
++   }
+    mtx_unlock(&chain->wsi->mutex);
+    if (has_buffers && !hand_over)
+       screen.destroy_window_buffers(chain->window);
+    if (chain->dequeue_started) {
+-      if (has_buffers && hand_over && dequeue_waits) {
++      if (detach)
+          thrd_detach(chain->dequeue_thread);
+-         chain->dequeue_detached = true;
+-      } else {
++      else
+          thrd_join(chain->dequeue_thread, NULL);
+-      }
+       chain->dequeue_started = false;
+    }
+ }
+@@ -1314,8 +1338,13 @@ wsi_screen_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+    uint32_t created = 0;
+    result = wsi_screen_make_buffers(chain, pCreateInfo, format);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      /* The swapchain that had the window's buffers gave them up, and its
++       * dequeue thread may wait for them in Screen until they go.
++       */
++      screen.destroy_window_buffers(chain->window);
+       goto fail;
++   }
+ 
+    /* The images, of the buffers' layout. */
+    struct wsi_image_info *info = &chain->base.image_info;
+@@ -1400,6 +1429,25 @@ wsi_screen_finish_wsi(struct wsi_device *wsi_device,
+    struct wsi_screen *wsi = wsi_screen_get(wsi_device);
+    if (!wsi)
+       return;
++
++   /* Dequeue threads on their own ended with the last swapchain of their
++    * window, if not before: let them finish with the driver.
++    */
++   const uint64_t give_up = os_time_get_nano() + 1000000000;
++   mtx_lock(&wsi->mutex);
++   while (wsi->detached && os_time_get_nano() < give_up) {
++      mtx_unlock(&wsi->mutex);
++      os_time_sleep(1000);
++      mtx_lock(&wsi->mutex);
++   }
++   const uint32_t detached = wsi->detached;
++   mtx_unlock(&wsi->mutex);
++   if (detached) {
++      mesa_loge("wsi: %u threads still wait in Screen", detached);
++      wsi_device->wsi[VK_ICD_WSI_PLATFORM_SCREEN] = NULL;
++      return; /* they use it */
++   }
++
+    if (wsi->owns_virtgpu_fd && wsi->virtgpu_fd >= 0)
+       close(wsi->virtgpu_fd);
+    mtx_destroy(&wsi->mutex);

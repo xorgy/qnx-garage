@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aaron Muir Hamilton <aaron@correspondwith.me>
+Date: Tue, 15 Dec 2026 10:33:53 -0500
+Subject: [PATCH] venus/qnx: close refused imports, map blobs imported again
+
+An import smaller than the memory wanted was refused, but the blob the
+resource manager had made for it stayed until the device was closed:
+close it, unless it is that of a live bo.
+
+A blob imported again gives the bo of the first import, which could not
+be mapped if the memory type of that import was not host visible: let it
+be mapped from then on.
+
+diff --git a/src/virtio/vulkan/vn_renderer_qnx.c b/src/virtio/vulkan/vn_renderer_qnx.c
+index be729c8b4bf..b583918127f 100644
+--- a/src/virtio/vulkan/vn_renderer_qnx.c
++++ b/src/virtio/vulkan/vn_renderer_qnx.c
+@@ -425,7 +425,15 @@ qnx_bo_import_token(struct qnx_gpu *gpu,
+       vn_log(gpu->instance, "IMPORT failed: err=%s", strerror(errno));
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
++
++   /* Importing a token again gives the same handle: a live bo with that
++    * handle is the blob's.
++    */
++   struct qnx_bo *bo = util_sparse_array_get(&gpu->bo_array, args.handle);
++   const bool live = bo->handle == args.handle;
+    if (args.size < size) {
++      if (!live)
++         qnx_close(gpu, args.handle);
+       mtx_unlock(&gpu->import_mutex);
+       vn_log(gpu->instance,
+              "IMPORT: blob of %" PRIu64 " bytes, %" PRIu64 " wanted",
+@@ -438,12 +446,10 @@ qnx_bo_import_token(struct qnx_gpu *gpu,
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+       blob_flags &= ~VIRTGPU_QNX_BLOB_FLAG_USE_MAPPABLE;
+ 
+-   struct qnx_bo *bo = util_sparse_array_get(&gpu->bo_array, args.handle);
+-   /* Importing a token again gives the same handle: a live bo with that
+-    * handle is the blob's.
+-    */
+-   if (bo->handle == args.handle) {
++   if (live) {
+       vn_refcount_fetch_add_relaxed(&bo->base.refcount, 1);
++      /* an import before may not have been host visible */
++      bo->blob_flags |= blob_flags;
+    } else {
+       *bo = (struct qnx_bo){
+          .base = {
