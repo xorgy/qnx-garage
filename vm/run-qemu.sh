@@ -42,7 +42,7 @@
 # see vm/qmp-input.py).
 #
 # QNX_DATA_DISK names a raw disk image to attach as a second disk, on
-# virtio-blk (x86_64 only: the guest's devb-virtio needs a PCI server),
+# virtio-blk (QNX's devb-virtio needs a PCI server: x86_64 only),
 # e.g. a qnx6 filesystem for an application's data, for devb-virtio or
 # devv-virtio-blk.
 #
@@ -114,7 +114,7 @@ esac
 args+=(-device "$gpu" -display "$display" -serial file:console.log)
 args+=(-monitor "unix:$vm/monitor.sock,server,nowait"
        -qmp "unix:$vm/qmp.sock,server,nowait")
-if [ "${QNX_DATA_DISK:-}" ] && [ "$arch" = x86_64 ]; then
+if [ "${QNX_DATA_DISK:-}" ]; then
   # on an I/O thread of its own (not QEMU's main loop, which the display
   # keeps busy), through io_uring
   args+=(-object iothread,id=dataio
