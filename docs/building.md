@@ -41,7 +41,7 @@ The scripts take these from the environment:
 | | for | default |
 |---|---|---|
 | `GARAGE_WORK` | everything fetched and built (some 6 GB) | `work/` |
-| `GARAGE_ARCH` | the guest's architecture, `x86_64` or `aarch64` | `x86_64` |
+| `GARAGE_ARCH` | the guest's architecture, `x86_64` or `aarch64` (`vm/*.sh` take it as their first argument) | `x86_64` |
 | `GARAGE_JOBS` | parallel compile jobs | all CPUs |
 | `GARAGE_SSH_KEY` | the key for the guest's root | `work/id_ed25519`, made if need be |
 | `GARAGE_MIRROR_QEMU`, `_MESA`, ... | a local clone to fetch from | `sources.list`'s URL |

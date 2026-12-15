@@ -19,7 +19,7 @@ source "$(dirname "$0")/common.sh"
 case "$arch" in x86_64) port=${QNX_SSH_PORT:-2224} ;; aarch64) port=${QNX_SSH_PORT:-2225} ;; esac
 key=${GARAGE_SSH_KEY:-$work/id_ed25519}
 guest() {
-  ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+  ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
     -o ConnectTimeout=5 -p "$port" root@127.0.0.1 "$@"
 }
 running() { [ -f "$vm/qemu.pid" ] && kill -0 "$(cat "$vm/qemu.pid")" 2>/dev/null; }
@@ -34,7 +34,7 @@ case "$what" in
     [ -x "$QNX_QEMU_DIR/qemu-system-$arch" ] || die "no QEMU: scripts/build-host.sh builds it"
     if [ "$what" = window ]; then
       [ "${WAYLAND_DISPLAY:-}" ] || [ "${QNX_DISPLAY:-}" ] ||
-        die "no Wayland compositor here: set QNX_DISPLAY=gtk,gl=on, or run headless"
+        die "no Wayland compositor here: run headless, or set QNX_DISPLAY=gtk,gl=on (for a QEMU built with GTK 3)"
       export QNX_DISPLAY=${QNX_DISPLAY:-wayland,gl=on} QNX_FOREGROUND=1
     fi
     exec "$root/vm/run-qemu.sh" "$arch" "$@"

@@ -6,6 +6,8 @@ without copying them, and a navigation application to show for it.
 
 ![annaiki, a map application, in a QNX Screen window in QEMU](docs/images/annaiki.jpg)
 
+<sub>Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL.</sub>
+
 QNX's [prebuilt images](https://www.qnx.com/developers/docs/qnxeverywhere/com.qnx.doc.target_images/topic/qsti_qemu/additional_specs.html)
 for QEMU accelerate OpenGL, through virgl.  There is no Vulkan, and an image
 made from the SDP with `mkqnximage` has a serial console only: the package
@@ -86,22 +88,28 @@ services say, and `scripts/run.sh stop` ends it.
 
 From the QNX Software Center, besides `com.qnx.qnx800` itself:
 `com.qnx.qnx800.target.screen.base` (Screen),
+`com.qnx.qnx800.target.screen.ddk` (the headers that its modules build with),
 `com.qnx.qnx800.target.drivers.libfdt`,
 `com.qnx.qnx800.target.input.keyboard` and
 `com.qnx.qnx800.target.net.openSSH`.
 
 For Rust: `rustup toolchain install nightly-2026-10-30 --component rust-src`.
 
-Host packages, beyond a C compiler, git and Python 3:
+Host packages, beyond a C compiler, make, git and Python 3:
 
-- Arch: `meson ninja pkgconf glib2 pixman libepoxy mesa virglrenderer wayland
-  wayland-protocols libxkbcommon libslirp liburing shaderc zstd openssh noto-fonts`
-- Debian, Ubuntu: `meson ninja-build pkg-config python3-venv flex bison
+- Arch: `meson ninja pkgconf python-mako python-yaml python-packaging glib2 pixman libepoxy mesa virglrenderer wayland
+  wayland-protocols libxkbcommon libslirp liburing shaderc zstd openssh
+  fontconfig noto-fonts`
+- Debian, Ubuntu: `meson ninja-build pkg-config python3-venv python3-mako
+  python3-yaml python3-packaging flex bison
   libglib2.0-dev libpixman-1-dev libepoxy-dev libgbm-dev
   libvirglrenderer-dev libwayland-dev wayland-protocols libxkbcommon-dev
-  libslirp-dev liburing-dev glslc zstd openssh-client fonts-noto-core`
+  libslirp-dev liburing-dev glslc zstd openssh-client fontconfig
+  fonts-noto-core`
 
-virglrenderer must be built with Venus.  `scripts/build-host.sh` and the
+Mesa needs Meson 1.7 or later: where the distribution's is older (Ubuntu
+24.04, Debian 12), `pipx install meson`.  virglrenderer must be built with
+Venus.  `scripts/build-host.sh` and the
 others say what they miss.
 
 ## How it fits together
@@ -159,7 +167,14 @@ More to read:
 
 ISC ([LICENSE](LICENSE)), except:
 
-- `annaiki/`: ISC (`annaiki/LICENSE`), and what `annaiki/` says of its parts
+- `annaiki/`: ISC (`annaiki/LICENSE`), except, with their own licenses,
+  `annaiki/patches/libloading` (ISC) and `annaiki/patches/memmap2` (MIT or
+  Apache-2.0); and, under Apache-2.0
+  (`annaiki/patches/memmap2/LICENSE-APACHE` has its text), the test data in
+  `annaiki/crates/pluscode`, from Google's
+  [Open Location Code](https://github.com/google/open-location-code), and
+  what `annaiki/crates/kokoro` ports of
+  [misaki](https://github.com/hexgrad/misaki)
 - `patches/`: each the license of the project it changes: QEMU
   GPL-2.0-or-later, Mesa MIT, the Vulkan loader Apache-2.0
 - `maps/`: OpenStreetMap data, © OpenStreetMap contributors, ODbL

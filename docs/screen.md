@@ -105,10 +105,11 @@ end.)
    `vm/screen.sh` starts after Screen): an input provider
    (`SCREEN_INPUT_PROVIDER_CONTEXT`, `screen_inject_event()`) for
    devi-virtio-input's devices.  Keyboards give keyboard events with USB
-   scan codes, caps and symbols (US; Shift, Caps and Num Lock) and
-   modifiers; tablets and mice pointer events (position on the first
+   scan codes, caps, symbols and modifiers, repeated while held (`-r
+   DELAY,RATE`): in the host's layout, with the host's locks, where QEMU's
+   virtio-keyboard gives them (`keysyms=on`), else a US one's; tablets and mice pointer events (position on the first
    display, buttons, wheels); touch screens multitouch events; touchpads'
-   two fingers scroll.  Screen runs with `input = none` (no io-hid) and
+   two fingers scroll, and pinch to zoom (Ctrl and the wheel).  Screen runs with `input = none` (no io-hid) and
    the SDP's `en_US_101` keymap.  It can start before Screen and
    devi-virtio-input, as services do at boot: it waits for each (60 s;
    `-w SECONDS`, 0 for as long as it takes), logging that it does.  It lets
@@ -279,8 +280,8 @@ allocator or WFD driver contract):
   with `screen_create_device_type(SCREEN_EVENT_MTOUCH_TOUCH)`; without one
   they go through.  Keyboard devices want a keymap (`keymap` in
   `graphics.conf`), else Screen logs that it has none for each new one.
-- A new window doesn't get the first input event of each kind: Screen
-  takes it for focus.
+- Screen loses the first event it's given of each input device, so
+  `screen-input` first gives it one that means nothing.
 - Screen's fill rectangles end just outside, at the bottom right (as
   exclusive bounds), whatever `blit.h` says of `win_rect`.
 - Through Venus, RADV reads a vertex shader's push constant array

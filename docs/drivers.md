@@ -53,9 +53,10 @@ A virtio-blk resource manager without io-blk, to measure what a virtio
 disk can do on QNX and to read at that speed.  `/dev/vblk<N>` is the
 disk's bytes: `read()`/`pread()` at any offset, `write()` of the disk's
 whole logical blocks (512 bytes mostly), `fstat()` for the size.  It uses
-every queue the device has, each on its own MSI-X vector and interrupt
-thread, which replies to the client when the device is done; a read's data
-is copied once, in the reply.
+the device's queues (up to 8, or `-q`), each on its own MSI-X vector and
+interrupt thread, which replies to the client when the device is done (on
+one interrupt and thread, where there's no PCI server); a read's data is
+copied once, in the reply.
 `DCMD_VBLK_ATTACH` and `DCMD_VBLK_READ` read into a client's shared memory
 with no copy at all.  For a filesystem on top, run io-blk on it through
 devb-loopback:
@@ -86,8 +87,8 @@ the host's page cache: random reads from a fixed seed (`tools/readbench`).
 | 1 MiB | 164 us (6.4 GB/s) | 1248 us (0.84 GB/s) |
 | 64 KiB, four readers | 105 us each, 2.5 GB/s in all | 214 us each, 1.2 GB/s in all |
 
-devb-virtio costs about 50 us more a request and about 1.1 us more a
-KiB: a request is about as long as the device takes (the host's few us
+devb-virtio costs about 50 us more for a small request, and about 1 us
+more a KiB for large ones: a request is about as long as the device takes (the host's few us
 and the round trip) plus the one copy, at most, in devv-virtio-blk.
 
 Through a filesystem (qnx6, io-blk's cache cold for each run) both cost

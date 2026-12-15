@@ -55,6 +55,7 @@ export LD_LIBRARY_PATH=/data/mesa/lib
 /data/garage/bin/vksmoke                    # devices, then a 1M-invocation compute check
 /data/garage/bin/vktriangle /tmp/tri.ppm    # renders and checks a triangle
 /data/garage/bin/vkdisplay -t 10            # an animation through VK_KHR_display
+export LD_LIBRARY_PATH=/data/screen:/data/mesa/lib   # (Screen's library, too)
 /data/garage/bin/vkdisplay -s -t 10         # the same in a Screen window (vm/screen.sh)
 /data/garage/bin/vkscreenbuf                # VK_QNX_external_memory_screen_buffer (Screen)
 ```

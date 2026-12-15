@@ -11,7 +11,7 @@ case "$arch" in
 esac
 # (the guest's host key changes with each new image)
 guest_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
-[ "${QNX_SSH_KEY:-}" ] && guest_opts+=(-i "$QNX_SSH_KEY")
+[ "${QNX_SSH_KEY:-}" ] && guest_opts+=(-i "$QNX_SSH_KEY" -o IdentitiesOnly=yes)
 guest() { ssh "${guest_opts[@]}" -p "$guest_port" root@127.0.0.1 "$@"; }
 
 # guest_copy DIR TO: DIR's contents, into TO there.

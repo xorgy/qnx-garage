@@ -14,7 +14,7 @@
 #   annaiki   the map application in annaiki/ (work/annaiki; x86_64 only)
 source "$(dirname "$0")/common.sh"
 case "${1:-}" in -h|--help) usage; exit ;; esac
-need git meson ninja glslc python3
+need git meson ninja make glslc python3
 need_sdp
 parts=("$@")
 [ ${#parts[@]} -gt 0 ] || parts=(drivers mesa loader annaiki)
