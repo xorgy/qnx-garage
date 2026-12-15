@@ -34,7 +34,8 @@ open_screen(void)
    if (screen_fd >= 0)
       close(screen_fd);
    screen_pid = 0;
-   screen_fd = open(SCREEN_PATH, O_RDWR | O_CLOEXEC);
+   /* (a directory: opening it to write fails) */
+   screen_fd = open(SCREEN_PATH, O_RDONLY | O_CLOEXEC);
    struct _server_info info;
    if (screen_fd >= 0 && ConnectServerInfo(0, screen_fd, &info) == screen_fd && info.pid > 1)
       screen_pid = info.pid;
@@ -64,6 +65,8 @@ screen_connect(const char *name, int type, int seconds, screen_context_t *ctx,
          } else if (count < 1) {
             why = "it has no display";
          } else {
+            if (!screen_pid && screen_fd < 0)
+               open_screen(); /* (it came after the open above) */
             if (waited)
                *waited = tries > 0;
             return true;
