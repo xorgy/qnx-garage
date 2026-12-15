@@ -52,9 +52,10 @@ axis ranges).  See `include/vinput_qnx.h`.
 A virtio-blk resource manager without io-blk, to measure what a virtio
 disk can do on QNX and to read at that speed.  `/dev/vblk<N>` is the
 disk's bytes: `read()`/`pread()` at any offset, `write()` of the disk's
-whole logical blocks (512 bytes mostly), `fstat()` for the size.  It uses every queue the device has, each
-on its own MSI-X vector and interrupt thread, which replies to the client
-when the device is done; a read's data is copied once, in the reply.
+whole logical blocks (512 bytes mostly), `fstat()` for the size.  It uses
+every queue the device has, each on its own MSI-X vector and interrupt
+thread, which replies to the client when the device is done; a read's data
+is copied once, in the reply.
 `DCMD_VBLK_ATTACH` and `DCMD_VBLK_READ` read into a client's shared memory
 with no copy at all.  For a filesystem on top, run io-blk on it through
 devb-loopback:

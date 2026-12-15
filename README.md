@@ -59,11 +59,18 @@ ok    the display's modes (displayinfo)
 ok    a Vulkan swapchain in a Screen window (vkdisplay -s)
 ok    Screen buffers in Vulkan (vkscreenbuf)
 ok    Screen's GPU blitter (blittest)
+ok    a disk's bytes, and 64 KiB reads (devv-virtio-blk)
 ok    a key from the host
+ok    input, Screen and annaiki restarted
+ok    a key from the host, after that
 ok    the same services, after all that
 ok    no core dumps
 all passed
 ```
+
+`tests/host/run-virtgpu.sh` and `tests/host/run-blkinput.sh` test the
+drivers on the build machine, against stand-ins for QNX and the device, with
+sanitizers: no guest, and no GPU.
 
 `scripts/run.sh ssh` gives a shell in the guest, `scripts/run.sh log` what its
 services say, and `scripts/run.sh stop` ends it.
