@@ -589,8 +589,8 @@ config_events_locked(void)
  */
 #define POLL_INTERVAL_NS 10000000ull
 
-void *
-gpu_irq_thread(void *arg)
+static void *
+irq_thread(void *arg)
 {
    (void)arg;
    pthread_setname_np(pthread_self(), "irq");
@@ -886,7 +886,7 @@ gpu_init(unsigned instance, uint32_t default_alignment)
    pthread_attr_t tattr;
    pthread_attr_init(&tattr);
    pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
-   ret = pthread_create(&thread, &tattr, gpu_irq_thread, NULL);
+   ret = pthread_create(&thread, &tattr, irq_thread, NULL);
    pthread_attr_destroy(&tattr);
    if (ret)
       return ret;
@@ -898,6 +898,13 @@ gpu_init(unsigned instance, uint32_t default_alignment)
    pthread_mutex_unlock(&g.lock);
 
    return ret;
+}
+
+void
+gpu_stop(void)
+{
+   if (g.pci.common)
+      (void)vpci_reset(&g.pci);
 }
 
 void

@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,6 +358,59 @@ io_unblock(resmgr_context_t *ctp, io_pulse_t *msg, RESMGR_OCB_T *ocb)
    return iofunc_unblock_default(ctp, msg, &ocb->base);
 }
 
+/* The signals that end the driver, which a thread waits for (blocked in all
+ * of them).
+ */
+static sigset_t end_signals;
+
+/* Ends the driver in order: the device writes its answers to memory of this
+ * process, some only when the GPU or the display is done, and must not
+ * once the system gives that memory to someone else.
+ */
+static void *
+end_thread(void *arg)
+{
+   int sig, ret;
+   while ((ret = sigwait(&end_signals, &sig)) == EINTR)
+      ;
+   if (ret) {
+      log_err("sigwait: %s; only SIGKILL ends this", strerror(ret));
+      return NULL;
+   }
+   log_info("signal %d: resetting the device", sig);
+   gpu_stop();
+   _exit(EXIT_SUCCESS);
+}
+
+/* Before the other threads start, which inherit the mask. */
+static void
+handle_end_signals(void)
+{
+   static const int signals[] = {SIGTERM, SIGINT, SIGHUP};
+   bool any = false;
+   sigemptyset(&end_signals);
+   for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+      /* nohup and the like start it with some ignored, and they stay so. */
+      struct sigaction sa;
+      if (!sigaction(signals[i], NULL, &sa) && sa.sa_handler != SIG_IGN) {
+         sigaddset(&end_signals, signals[i]);
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+   pthread_sigmask(SIG_BLOCK, &end_signals, NULL);
+
+   pthread_t thread;
+   const int ret = pthread_create(&thread, NULL, end_thread, NULL);
+   if (ret) {
+      log_err("pthread_create: %s", strerror(ret));
+      pthread_sigmask(SIG_UNBLOCK, &end_signals, NULL);
+   } else {
+      pthread_detach(thread);
+   }
+}
+
 /* Each blob a client has mapped takes a file descriptor here, and the
  * default limit is about a thousand.
  */
@@ -452,6 +507,7 @@ main(int argc, char **argv)
       setenv("PCI_CAP_MODULE_DIR", "/proc/boot", 0);
 
    raise_fd_limit();
+   handle_end_signals();
 
    int ret = gpu_init(instance, (uint32_t)alignment);
    if (ret)

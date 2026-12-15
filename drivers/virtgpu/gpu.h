@@ -24,8 +24,10 @@ struct gpu_ctx;
  * least the page size).  Returns 0 or an errno value.
  */
 int gpu_init(unsigned instance, uint32_t default_alignment);
-/* Handles the device's interrupts; does not return. */
-void *gpu_irq_thread(void *arg);
+/* Resets the device, so that it writes to no memory of this process any
+ * more, which is about to exit.
+ */
+void gpu_stop(void);
 
 void gpu_get_info(struct virtgpu_qnx_info *info);
 /* Copies up to size bytes of the capset into data and returns its size, or
