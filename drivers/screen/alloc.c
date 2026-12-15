@@ -94,7 +94,7 @@ make_buffer(int width, int height, int format, int usage, const uint64_t *layout
       err = memobj_create_wrapped(&memobj, wrap);
       memobj_wrap_attr_destroy(wrap);
       if (err)
-         vgs_log("memobj_create_wrapped: %s", strerror(err));
+         vgs_log_some("memobj_create_wrapped: %s", strerror(err));
    }
    if (!err) {
       err = scrmem_attr_create(&attr);
@@ -106,15 +106,15 @@ make_buffer(int width, int height, int format, int usage, const uint64_t *layout
       err = scrmem_create(out, attr);
       scrmem_attr_destroy(attr);
       if (err)
-         vgs_log("scrmem_create: %s", strerror(err));
+         vgs_log_some("scrmem_create: %s", strerror(err));
    }
    vgs_trace("  buffer: %s; token %016" PRIx64 ", fd %d, offset %" PRId64 ", size %d, stride %d, "
              "modifier 0x%" PRIx64 ", flags 0x%x, vaddr %p, paddr 0x%" PRIx64,
              err ? strerror(err) : "made", b->vgs.token, img->fd, (int64_t)img->offset, img->size,
              img->strides[0], img->modifier, img->flags, img->vaddr, (uint64_t)img->paddr);
    if (err) {
-      vgs_log("a buffer for Screen (%dx%d, format %d): %s", width, height, format,
-              strerror(err));
+      vgs_log_some("a buffer for Screen (%dx%d, format %d): %s", width, height, format,
+                   strerror(err));
       if (memobj)
          memobj_close(memobj);
       vgs_image_destroy(&b->vgs);

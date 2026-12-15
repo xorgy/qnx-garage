@@ -46,7 +46,9 @@ vgs_set_image_token(win_image_t *img, uint64_t token)
    memcpy(img->reserved_904, &token, sizeof(token));
 }
 
-/* Starts the connection to devg-virtgpu (once); 0 or an errno value. */
+/* Starts the connection to devg-virtgpu (once; the first time, waiting some
+ * seconds for it to start); 0 or an errno value.
+ */
 int vgs_init(void);
 int vgs_fd(void);
 
@@ -105,9 +107,10 @@ void vgs_image_destroy(struct vgs_image *img);
 /* A buffer of ours, by token (the allocator's image, while it lasts). */
 const struct vgs_image *vgs_image_find(uint64_t token);
 /* Called as an image goes, before its Vulkan image does: the blitter's
- * (blit.c), to stop using it.
+ * (blit.c), to stop using it.  False if the GPU may use it still (it hangs):
+ * the Vulkan image and its memory are then left as they are.
  */
-extern void (*vgs_image_release_hook)(const struct vgs_image *img);
+extern bool (*vgs_image_release_hook)(const struct vgs_image *img);
 /* Set while Screen's blitter is ours (blit.c): buffers only the GPU and
  * display use go in the GPU's memory, in the best layout for it.
  */
@@ -128,6 +131,17 @@ bool vgs_vk_get(struct vgs_vk *out);
 
 #define vgs_log(fmt, ...)                                                    \
    fprintf(stderr, "virtgpu-screen: " fmt "\n", ##__VA_ARGS__)
+
+/* The same, of what can go wrong at each frame or buffer: the 1st, 2nd, 4th,
+ * 8th... time there.
+ */
+#define vgs_log_some(fmt, ...)                                               \
+   do {                                                                      \
+      static unsigned times;                                                 \
+      const unsigned n = __atomic_add_fetch(&times, 1, __ATOMIC_RELAXED);    \
+      if (!(n & (n - 1)))                                                    \
+         vgs_log(fmt " (%u so far)", ##__VA_ARGS__, n);                      \
+   } while (0)
 
 /* What Screen asks of the modules, logged if VIRTGPU_SCREEN_TRACE is set;
  * and every so often, how flips go, if VIRTGPU_SCREEN_STATS is.

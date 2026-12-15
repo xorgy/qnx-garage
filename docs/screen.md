@@ -296,4 +296,9 @@ allocator or WFD driver contract):
   `screen -vv` logs clients' requests and Screen's blits to slog2.
 - The modules load Venus from `VIRTGPU_SCREEN_VULKAN` (default
   `libvulkan_virtio.so`, on the library path), and use
-  `VIRTGPU_SCREEN_DEVICE` (default `/dev/virtgpu0`).
+  `VIRTGPU_SCREEN_DEVICE` (default `/dev/virtgpu0`).  Screen can start
+  before devg-virtgpu: the first use of the device waits up to 10 s for it.
+- What goes wrong at each buffer or frame is logged the 1st, 2nd, 4th,
+  8th... time, with the count.  A batch of the blitter's that the GPU
+  hasn't done in 15 s is given up: Screen goes on, without composition on
+  the GPU while it hangs, and what the batch uses stays allocated.

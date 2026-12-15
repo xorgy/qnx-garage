@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,6 +108,27 @@ vgs_start(void)
 
 /* ----- devg-virtgpu ------------------------------------------------------ */
 
+/* How long the first vgs_init() waits for devg-virtgpu to appear (at boot,
+ * Screen can start before it), in ms.
+ */
+#define DEVICE_WAIT_MS 10000
+
+static int
+open_device(const char *path)
+{
+   static bool waited;
+   int file = open(path, O_RDWR | O_CLOEXEC);
+   if (file < 0 && errno == ENOENT && !waited) {
+      vgs_log("waiting for %s", path);
+      for (int ms = 0; file < 0 && errno == ENOENT && ms < DEVICE_WAIT_MS; ms += 100) {
+         usleep(100000);
+         file = open(path, O_RDWR | O_CLOEXEC);
+      }
+   }
+   waited = true;
+   return file;
+}
+
 int
 vgs_init(void)
 {
@@ -115,10 +137,12 @@ vgs_init(void)
    if (fd < 0) {
       /* (another devg-virtgpu's, for one started with -p) */
       const char *path = getenv("VIRTGPU_SCREEN_DEVICE");
-      fd = open(path ? path : VIRTGPU_QNX_PATH, O_RDWR | O_CLOEXEC);
+      if (!path)
+         path = VIRTGPU_QNX_PATH;
+      fd = open_device(path);
       if (fd < 0) {
          ret = errno;
-         vgs_log("%s: %s", path ? path : VIRTGPU_QNX_PATH, strerror(ret));
+         vgs_log_some("%s: %s", path, strerror(ret));
       } else {
          /* A context (for imports and flips): Venus's, as no other is
           * needed for those.
@@ -128,7 +152,7 @@ vgs_init(void)
          strcpy(init.name, "screen");
          ret = devctl(fd, DCMD_VIRTGPU_CONTEXT_INIT, &init, sizeof(init), NULL);
          if (ret) {
-            vgs_log("context: %s", strerror(ret));
+            vgs_log_some("context: %s", strerror(ret));
             close(fd);
             fd = -1;
          }
@@ -176,9 +200,7 @@ vgs_blob_get(uint64_t token, uint32_t *handle)
          return 0;
       }
    }
-   struct virtgpu_qnx_import import = {.token = token};
-   ret = devctl(fd, DCMD_VIRTGPU_IMPORT, &import, sizeof(import), NULL);
-   if (!ret && blob_count == blob_cap) {
+   if (blob_count == blob_cap) {
       const size_t cap = blob_cap ? blob_cap * 2 : 64;
       struct blob_ref *b = realloc(blobs, cap * sizeof(*b));
       if (b) {
@@ -188,6 +210,9 @@ vgs_blob_get(uint64_t token, uint32_t *handle)
          ret = ENOMEM;
       }
    }
+   struct virtgpu_qnx_import import = {.token = token};
+   if (!ret)
+      ret = devctl(fd, DCMD_VIRTGPU_IMPORT, &import, sizeof(import), NULL);
    if (!ret) {
       blobs[blob_count++] = (struct blob_ref){token, import.handle, 1};
       *handle = import.handle;
@@ -286,18 +311,19 @@ vgs_bpp(int screen_format)
 /* ----- the Vulkan device ------------------------------------------------- */
 
 static struct {
-   bool tried;
    VkInstance instance;
    VkPhysicalDevice physical;
    VkDevice device;
    VkPhysicalDeviceMemoryProperties memory;
    uint32_t queue_family; /* a graphics one */
+   uint32_t max_size;     /* of an image, either way */
    bool dynamic_rendering;
    PFN_vkGetInstanceProcAddr gipa;
 #define VK_FN(name) PFN_vk##name name
    VK_FN(GetDeviceProcAddr);
    VK_FN(DestroyInstance);
    VK_FN(EnumeratePhysicalDevices);
+   VK_FN(GetPhysicalDeviceProperties);
    VK_FN(GetPhysicalDeviceMemoryProperties);
    VK_FN(GetPhysicalDeviceFormatProperties2);
    VK_FN(GetPhysicalDeviceImageFormatProperties2);
@@ -316,20 +342,18 @@ static struct {
 #undef VK_FN
 } vk;
 
-/* Starts the Vulkan device (once): Mesa's Venus driver, loaded directly
- * (QNX's loader finds drivers through Screen, which is starting).
+/* Starts the Vulkan device: Mesa's Venus driver, loaded directly (QNX's
+ * loader finds drivers through Screen, which is starting).
  */
 static bool
-vk_init_locked(void)
+vk_start(void)
 {
-   if (vk.tried)
-      return vk.device != VK_NULL_HANDLE;
-   vk.tried = true;
-
    const char *path = getenv("VIRTGPU_SCREEN_VULKAN");
-   void *lib = dlopen(path ? path : "libvulkan_virtio.so", RTLD_NOW | RTLD_LOCAL);
+   static void *lib;
+   if (!lib)
+      lib = dlopen(path ? path : "libvulkan_virtio.so", RTLD_NOW | RTLD_LOCAL);
    if (!lib) {
-      vgs_log("%s: %s", path ? path : "libvulkan_virtio.so", dlerror());
+      vgs_log_some("%s: %s", path ? path : "libvulkan_virtio.so", dlerror());
       return false;
    }
    PFN_vkGetInstanceProcAddr gipa =
@@ -337,7 +361,7 @@ vk_init_locked(void)
    VkResult (*negotiate)(uint32_t *) =
       (VkResult(*)(uint32_t *))dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
    if (!gipa) {
-      vgs_log("the Vulkan driver lacks vk_icdGetInstanceProcAddr");
+      vgs_log_some("the Vulkan driver lacks vk_icdGetInstanceProcAddr");
       return false;
    }
    vk.gipa = gipa;
@@ -359,13 +383,15 @@ vk_init_locked(void)
    };
    VkResult r = create_instance(&instance_info, NULL, &vk.instance);
    if (r != VK_SUCCESS) {
-      vgs_log("vkCreateInstance: %d", r);
+      vgs_log_some("vkCreateInstance: %d", r);
+      vk.instance = VK_NULL_HANDLE;
       return false;
    }
 #define LOAD(name) vk.name = (PFN_vk##name)gipa(vk.instance, "vk" #name)
    LOAD(GetDeviceProcAddr);
    LOAD(DestroyInstance);
    LOAD(EnumeratePhysicalDevices);
+   LOAD(GetPhysicalDeviceProperties);
    LOAD(GetPhysicalDeviceMemoryProperties);
    LOAD(GetPhysicalDeviceFormatProperties2);
    LOAD(GetPhysicalDeviceImageFormatProperties2);
@@ -377,9 +403,12 @@ vk_init_locked(void)
    uint32_t count = 1;
    r = vk.EnumeratePhysicalDevices(vk.instance, &count, &vk.physical);
    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !count) {
-      vgs_log("no Vulkan device");
+      vgs_log_some("no Vulkan device");
       return false;
    }
+   VkPhysicalDeviceProperties properties;
+   vk.GetPhysicalDeviceProperties(vk.physical, &properties);
+   vk.max_size = properties.limits.maxImageDimension2D;
    vk.GetPhysicalDeviceMemoryProperties(vk.physical, &vk.memory);
    for (uint32_t i = 0; i < vk.memory.memoryTypeCount; i++)
       vgs_trace("memory type %u: flags 0x%x, heap %u", i, vk.memory.memoryTypes[i].propertyFlags,
@@ -433,7 +462,7 @@ vk_init_locked(void)
    };
    r = vk.CreateDevice(vk.physical, &device_info, NULL, &vk.device);
    if (r != VK_SUCCESS) {
-      vgs_log("vkCreateDevice: %d", r);
+      vgs_log_some("vkCreateDevice: %d", r);
       vk.device = VK_NULL_HANDLE;
       return false;
    }
@@ -449,6 +478,21 @@ vk_init_locked(void)
    LOAD(GetMemoryFdKHR);
 #undef LOAD
    return true;
+}
+
+/* The Vulkan device, started the first time it's asked for, and the next time
+ * if it couldn't be (the host may have had no memory for it then).  Must
+ * hold the lock.
+ */
+static bool
+vk_init_locked(void)
+{
+   if (vk.device || vk_start())
+      return true;
+   if (vk.instance && vk.DestroyInstance)
+      vk.DestroyInstance(vk.instance, NULL);
+   vk.instance = VK_NULL_HANDLE;
+   return false;
 }
 
 /* The image usage Screen's buffers are made for: anything Screen's
@@ -595,7 +639,7 @@ vgs_image_find(uint64_t token)
    return found;
 }
 
-void (*vgs_image_release_hook)(const struct vgs_image *img);
+bool (*vgs_image_release_hook)(const struct vgs_image *img);
 
 static void
 image_register(struct vgs_image *img)
@@ -611,6 +655,8 @@ image_register(struct vgs_image *img)
    }
    if (image_count < image_cap)
       images[image_count++] = img;
+   else
+      vgs_log_some("no memory to list a buffer: the GPU doesn't composite it");
    pthread_mutex_unlock(&lock);
 }
 
@@ -652,6 +698,11 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
    if (!ready)
       return ENODEV;
 
+   if ((uint32_t)width > vk.max_size || (uint32_t)height > vk.max_size) {
+      vgs_log_some("a buffer of %dx%d is more than the GPU takes (%u)", width, height,
+                   vk.max_size);
+      return EINVAL;
+   }
    const VkFormat format = formats[fi].vk;
    const bool cpu = usage & (SCREEN_USAGE_READ | SCREEN_USAGE_WRITE);
    uint64_t modifiers[16];
@@ -686,12 +737,17 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
    VkImage image;
    VkResult r = vk.CreateImage(vk.device, &image_info, NULL, &image);
    if (r != VK_SUCCESS) {
-      vgs_log("vkCreateImage(%dx%d, format %d): %d", width, height, screen_format, r);
+      vgs_log_some("vkCreateImage(%dx%d, format %d): %d", width, height, screen_format, r);
       return ENOMEM;
    }
 
    VkMemoryRequirements req;
    vk.GetImageMemoryRequirements(vk.device, image, &req);
+   if (req.size > INT_MAX) { /* (win_image_t's size is an int) */
+      vgs_log_some("a buffer of %dx%d takes too much memory", width, height);
+      vk.DestroyImage(vk.device, image, NULL);
+      return ENOMEM;
+   }
    /* Host visible, for Screen to map.  Where the CPU may use it (or Screen
     * composite it on the CPU), cached: the guest maps it as the host does,
     * and a mapping the host has cached is one the host's GPU snoops, so the
@@ -710,7 +766,7 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
    if (type == UINT32_MAX) {
       vk.DestroyImage(vk.device, image, NULL);
-      vgs_log("no host visible memory for an image");
+      vgs_log_some("no host visible memory for an image");
       return ENOMEM;
    }
    const VkMemoryDedicatedAllocateInfo dedicated = {
@@ -729,13 +785,14 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
       .allocationSize = size,
       .memoryTypeIndex = type,
    };
-   VkDeviceMemory memory;
+   VkDeviceMemory memory = VK_NULL_HANDLE;
    r = vk.AllocateMemory(vk.device, &alloc_info, NULL, &memory);
    if (r == VK_SUCCESS)
       r = vk.BindImageMemory(vk.device, image, memory, 0);
    if (r != VK_SUCCESS) {
-      vgs_log("allocating an image's memory (%" PRIu64 " bytes): %d",
-              (uint64_t)size, r);
+      vgs_log_some("allocating an image's memory (%" PRIu64 " bytes): %d",
+                   (uint64_t)size, r);
+      vk.FreeMemory(vk.device, memory, NULL);
       vk.DestroyImage(vk.device, image, NULL);
       return ENOMEM;
    }
@@ -763,7 +820,7 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
    r = vk.GetMemoryFdKHR(vk.device, &fd_info, &file);
    if (r != VK_SUCCESS || (ret = vgs_file_token(file, &token)) ||
        (ret = vgs_blob_get(token, &handle))) {
-      vgs_log("sharing an image's memory: %d / %s", r, strerror(ret ? ret : EIO));
+      vgs_log_some("sharing an image's memory: %d / %s", r, strerror(ret ? ret : EIO));
       if (file >= 0)
          close(file);
       vk.FreeMemory(vk.device, memory, NULL);
@@ -792,6 +849,8 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
     */
    struct virtgpu_qnx_map map = {.handle = handle};
    ret = devctl(fd, DCMD_VIRTGPU_MAP, &map, sizeof(map), NULL);
+   if (!ret && map.size < size)
+      ret = EIO;
    if (!ret) {
       img->fd = shm_open_handle((shm_handle_t)map.shm_handle, O_RDWR);
       if (img->fd < 0)
@@ -823,7 +882,7 @@ vgs_image_create_in(int width, int height, int screen_format, int usage,
       }
    }
    if (ret) {
-      vgs_log("mapping a buffer: %s", strerror(ret));
+      vgs_log_some("mapping a buffer: %s", strerror(ret));
       vgs_image_destroy(img);
       return ret;
    }
@@ -836,8 +895,9 @@ vgs_image_destroy(struct vgs_image *img)
 {
    /* (the blitter may still use it) */
    image_unregister(img);
-   if (img->vk_image && vgs_image_release_hook)
-      vgs_image_release_hook(img);
+   const bool idle = !img->vk_image || !vgs_image_release_hook || vgs_image_release_hook(img);
+   if (!idle)
+      vgs_log_some("a buffer's memory is left allocated: the GPU doesn't finish with it");
    if (img->vaddr)
       munmap(img->vaddr, img->map_size);
    if (img->fd >= 0)
@@ -846,9 +906,9 @@ vgs_image_destroy(struct vgs_image *img)
       close(img->file);
    if (img->token)
       vgs_blob_put(img->token);
-   if (img->vk_memory)
+   if (idle && img->vk_memory)
       vk.FreeMemory(vk.device, (VkDeviceMemory)(uintptr_t)img->vk_memory, NULL);
-   if (img->vk_image)
+   if (idle && img->vk_image)
       vk.DestroyImage(vk.device, (VkImage)(uintptr_t)img->vk_image, NULL);
    *img = (struct vgs_image){.fd = -1, .file = -1};
 }

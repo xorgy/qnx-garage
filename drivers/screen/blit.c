@@ -140,6 +140,14 @@ static struct {
    .handles_lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
+/* How long a batch may take the GPU: past it, the GPU hangs, and Screen goes
+ * on without the batch.  (Linux resets a GPU that hangs, which ends the batch
+ * with an error, in less.)
+ */
+#define GPU_WAIT_NS 15000000000ull
+/* And once it hangs, until a batch is done. */
+#define GPU_STUCK_WAIT_NS 20000000ull
+
 #define BATCHES 4
 #define MAX_USED 64
 
@@ -150,8 +158,9 @@ struct ctx {
    struct {
       VkCommandBuffer cmd;
       VkFence fence;
-      bool pending; /* submitted, not waited for */
+      bool pending; /* submitted, not known to be done */
    } batches[BATCHES];
+   bool stuck;         /* one took too long, and none was done since */
    unsigned current;   /* the batch being recorded, if recording */
    bool recording;
    uint64_t serial;    /* of the batch being recorded */
@@ -455,6 +464,31 @@ end_rendering(struct ctx *c)
    }
 }
 
+/* Waits for a batch that was submitted; false if it isn't done (its command
+ * buffer, and the buffers it uses, are the GPU's still).  Must hold c->lock.
+ */
+static bool
+wait_batch(struct ctx *c, unsigned i)
+{
+   if (!c->batches[i].pending)
+      return true;
+   const VkResult r = g.WaitForFences(g.vk.device, 1, &c->batches[i].fence, VK_TRUE,
+                                      c->stuck ? GPU_STUCK_WAIT_NS : GPU_WAIT_NS);
+   if (r == VK_TIMEOUT && !c->stuck) {
+      vgs_log_some("blitter: the GPU hasn't done a batch in %llu s: going on without",
+                   GPU_WAIT_NS / 1000000000ull);
+      c->stuck = true;
+   }
+   if (r != VK_SUCCESS && r != VK_TIMEOUT)
+      vgs_log_some("blitter: vkWaitForFences: %d", r);
+   /* (a lost device runs nothing more) */
+   if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST)
+      return false;
+   c->batches[i].pending = false;
+   c->stuck = false;
+   return true;
+}
+
 /* Starts recording a batch (waiting for the one that used its command
  * buffer last).  Must hold c->lock.
  */
@@ -463,11 +497,10 @@ begin_batch(struct ctx *c)
 {
    if (c->recording)
       return true;
-   c->current = (c->current + 1) % BATCHES;
-   if (c->batches[c->current].pending) {
-      g.WaitForFences(g.vk.device, 1, &c->batches[c->current].fence, VK_TRUE, UINT64_MAX);
-      c->batches[c->current].pending = false;
-   }
+   const unsigned next = (c->current + 1) % BATCHES;
+   if (!wait_batch(c, next))
+      return false;
+   c->current = next;
    VkCommandBuffer cmd = c->batches[c->current].cmd;
    g.ResetCommandBuffer(cmd, 0);
    const VkCommandBufferBeginInfo begin = {
@@ -513,7 +546,7 @@ submit_batch(struct ctx *c)
    c->used_count = 0;
    c->recording = false;
    if (g.EndCommandBuffer(cmd)) {
-      vgs_log("blitter: a batch couldn't be recorded");
+      vgs_log_some("blitter: a batch couldn't be recorded");
       return;
    }
    VkFence fence = c->batches[c->current].fence;
@@ -527,22 +560,22 @@ submit_batch(struct ctx *c)
    const VkResult r = g.QueueSubmit(g.queue, 1, &submit, fence);
    pthread_mutex_unlock(&g.queue_lock);
    if (r)
-      vgs_log("blitter: vkQueueSubmit: %d", r);
+      vgs_log_some("blitter: vkQueueSubmit: %d", r);
    else
       c->batches[c->current].pending = true;
 }
 
-/* Submits, and waits for everything submitted.  Must hold c->lock. */
-static void
+/* Submits, and waits for everything submitted; false if not all of it is
+ * done.  Must hold c->lock.
+ */
+static bool
 finish_locked(struct ctx *c)
 {
    submit_batch(c);
-   for (unsigned i = 0; i < BATCHES; i++) {
-      if (c->batches[i].pending) {
-         g.WaitForFences(g.vk.device, 1, &c->batches[i].fence, VK_TRUE, UINT64_MAX);
-         c->batches[i].pending = false;
-      }
-   }
+   bool done = true;
+   for (unsigned i = 0; i < BATCHES; i++)
+      done &= wait_batch(c, i);
+   return done;
 }
 
 /* Makes h usable by the batch: acquired from the foreign queue the first
@@ -651,15 +684,15 @@ draw(struct ctx *c, struct handle *src, struct handle *dst, enum kind kind,
  * normalized device coordinates; false if nothing is left.
  */
 static bool
-dst_rect(const struct handle *dst, int x, int y, int w, int h, VkRect2D *scissor,
-         float ndc[4])
+dst_rect(const struct handle *dst, int64_t x, int64_t y, int64_t w, int64_t h,
+         VkRect2D *scissor, float ndc[4])
 {
-   const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-   const int x1 = x + w > (int)dst->width ? (int)dst->width : x + w;
-   const int y1 = y + h > (int)dst->height ? (int)dst->height : y + h;
+   const int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+   const int64_t x1 = x + w > dst->width ? dst->width : x + w;
+   const int64_t y1 = y + h > dst->height ? dst->height : y + h;
    if (x1 <= x0 || y1 <= y0)
       return false;
-   *scissor = (VkRect2D){{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+   *scissor = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
    ndc[0] = 2.0f * x / dst->width - 1.0f;
    ndc[1] = 2.0f * y / dst->height - 1.0f;
    ndc[2] = 2.0f * (x + w) / dst->width - 1.0f;
@@ -668,6 +701,24 @@ dst_rect(const struct handle *dst, int x, int y, int w, int h, VkRect2D *scissor
 }
 
 /* ----- the module --------------------------------------------------------- */
+
+/* Frees a context that nothing uses, or what was made of one. */
+static void
+free_ctx(struct ctx *c)
+{
+   const VkDevice dev = g.vk.device;
+   for (unsigned i = 0; i < BATCHES; i++)
+      g.DestroyFence(dev, c->batches[i].fence, NULL);
+   g.DestroyCommandPool(dev, c->pool, NULL);
+   g.DestroyDescriptorPool(dev, c->descriptors, NULL);
+   g.DestroyImageView(dev, c->dummy_view, NULL);
+   g.DestroyImage(dev, c->dummy, NULL);
+   g.FreeMemory(dev, c->dummy_memory, NULL);
+   if (c->sw)
+      g.sw.funcs.ctx_fini(c->sw);
+   pthread_mutex_destroy(&c->lock);
+   free(c);
+}
 
 static int
 blit_ctx_init(win_blit_ctx_t *out)
@@ -776,8 +827,8 @@ blit_ctx_init(win_blit_ctx_t *out)
                              0, NULL);
    }
    if (r) {
-      vgs_log("blitter: a context couldn't be made: %d", r);
-      free(c); /* (the objects made go with the device) */
+      vgs_log_some("blitter: a context couldn't be made: %d", r);
+      free_ctx(c);
       return ENOMEM;
    }
    if (g.have_sw && g.sw.funcs.ctx_init(&c->sw))
@@ -794,33 +845,32 @@ blit_ctx_fini(win_blit_ctx_t ctx)
 {
    struct ctx *c = (struct ctx *)ctx;
    pthread_mutex_lock(&c->lock);
-   finish_locked(c);
+   const bool done = finish_locked(c);
    pthread_mutex_unlock(&c->lock);
-   const VkDevice dev = g.vk.device;
-   for (unsigned i = 0; i < BATCHES; i++)
-      g.DestroyFence(dev, c->batches[i].fence, NULL);
-   g.DestroyCommandPool(dev, c->pool, NULL);
-   g.DestroyDescriptorPool(dev, c->descriptors, NULL);
-   g.DestroyImageView(dev, c->dummy_view, NULL);
-   g.DestroyImage(dev, c->dummy, NULL);
-   g.FreeMemory(dev, c->dummy_memory, NULL);
-   if (c->sw)
-      g.sw.funcs.ctx_fini(c->sw);
-   free(c);
+   if (done)
+      free_ctx(c);
+   else
+      vgs_log_some("blitter: a context is left as it is: the GPU doesn't finish with it");
 }
 
-/* Stops using a buffer that goes (vgs_image_release_hook). */
-static void
+/* Stops using a buffer that goes (vgs_image_release_hook); false if the GPU
+ * may use it still.
+ */
+static bool
 release_image(const struct vgs_image *img)
 {
+   bool idle = true;
    pthread_mutex_lock(&g.handles_lock);
    for (struct handle *h = g.handles; h; h = h->next) {
       if (h->vgs != img)
          continue;
       pthread_mutex_lock(&h->ctx->lock);
-      finish_locked(h->ctx);
-      g.DestroyImageView(g.vk.device, h->view, NULL);
-      g.FreeDescriptorSets(g.vk.device, h->ctx->descriptors, 1, &h->set);
+      if (finish_locked(h->ctx)) {
+         g.DestroyImageView(g.vk.device, h->view, NULL);
+         g.FreeDescriptorSets(g.vk.device, h->ctx->descriptors, 1, &h->set);
+      } else {
+         idle = false;
+      }
       h->vgs = NULL;
       h->image = VK_NULL_HANDLE;
       h->view = VK_NULL_HANDLE;
@@ -828,6 +878,7 @@ release_image(const struct vgs_image *img)
       pthread_mutex_unlock(&h->ctx->lock);
    }
    pthread_mutex_unlock(&g.handles_lock);
+   return idle;
 }
 
 static win_handle_t
@@ -885,6 +936,8 @@ blit_alloc(win_blit_ctx_t ctx, win_image_t *img)
                                 0, NULL);
          h->vgs = vgs;
       } else {
+         vgs_log_some("blitter: a buffer of %dx%d can't be drawn by the GPU: %d", img->width,
+                      img->height, r);
          if (h->view)
             g.DestroyImageView(dev, h->view, NULL);
          h->image = VK_NULL_HANDLE;
@@ -926,11 +979,11 @@ blit_free(win_blit_ctx_t ctx, win_handle_t handle)
    pthread_mutex_unlock(&g.handles_lock);
 
    pthread_mutex_lock(&c->lock);
-   if (h->image)
-      finish_locked(c); /* (batches may use it) */
-   if (h->view)
+   /* (batches may use it; those that don't end keep its view and set) */
+   const bool done = !h->image || finish_locked(c);
+   if (done && h->view)
       g.DestroyImageView(g.vk.device, h->view, NULL);
-   if (h->set)
+   if (done && h->set)
       g.FreeDescriptorSets(g.vk.device, c->descriptors, 1, &h->set);
    pthread_mutex_unlock(&c->lock);
    if (h->sw)
@@ -968,8 +1021,8 @@ blit_fill(win_blit_ctx_t ctx, win_handle_t dst_handle, const win_rect_t *rect,
       /* (Screen's are of the corners just outside, at the bottom right,
        * whatever blit.h says)
        */
-      if (dst_rect(dst, rect->x1, rect->y1, rect->x2 - rect->x1, rect->y2 - rect->y1,
-                   &scissor, p.dst))
+      if (dst_rect(dst, rect->x1, rect->y1, (int64_t)rect->x2 - rect->x1,
+                   (int64_t)rect->y2 - rect->y1, &scissor, p.dst))
          ret = draw(c, NULL, dst, alpha < 255 ? KIND_BLEND : KIND_COPY, &p, &scissor);
    }
    vgs_trace("blitter: fill (%d,%d)-(%d,%d) of %ux%u with 0x%08x, alpha %u%s: %d", rect->x1,
