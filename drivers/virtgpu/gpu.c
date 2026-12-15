@@ -43,6 +43,10 @@ struct req {
    size_t resp_size;
    uint32_t resp_len;
    bool done;
+   /* The device never answered, and may still write the response: the memory
+    * stays its own.
+    */
+   bool abandoned;
    /* A thread waits for the response and frees the request; otherwise the
     * interrupt thread frees it.
     */
@@ -73,6 +77,7 @@ struct resource {
    uint32_t blob_flags;
    uint64_t size; /* rounded up to g.blob_alignment */
    uint64_t modifier; /* the layout the device was told (0: linear) */
+   unsigned closing; /* blobs of it being closed, not detached yet */
    bool mapping; /* a thread is mapping it; g.cond tells when it has */
    bool mapped;
    uint64_t bar_off;
@@ -183,6 +188,8 @@ static struct {
    struct vq ctrlq;
    struct vq cursorq;
    bool irq_ready;
+   /* The device failed, and completes nothing more (device_lost_locked()). */
+   bool lost;
 
    struct capset capsets[MAX_CAPSETS];
    uint32_t capset_count;
@@ -244,7 +251,7 @@ pool_class(size_t size)
 static void
 req_free(struct req *r)
 {
-   if (!r)
+   if (!r || r->abandoned)
       return;
    const unsigned c = pool_class(r->mem_size);
    bool pooled = false;
@@ -356,15 +363,31 @@ wait_locked(void)
 /* The descriptors of a request. */
 #define REQ_DESCS 2
 
-/* Waits for room for count requests.  Like everything here that waits, it
- * releases the lock meanwhile: what was looked up before (blobs, syncs,
- * scanouts) has to be looked up again after.
+/* The device is in an error only a reset gets it out of.  What waits for it
+ * fails with EIO, as does all that needs it from now on.  (Started again,
+ * the driver resets the device; clients have to open it again.)
  */
 static void
+device_lost_locked(const char *why)
+{
+   if (g.lost)
+      return;
+   g.lost = true;
+   log_err("the device failed: %s; restart the driver", why);
+   pthread_cond_broadcast(&g.cond);
+}
+
+/* Waits for room for count requests.  Like everything here that waits, it
+ * releases the lock meanwhile: what was looked up before (blobs, syncs,
+ * scanouts) has to be looked up again after.  Returns 0, or EIO if the
+ * device is lost.
+ */
+static int
 wait_room_locked(unsigned count)
 {
-   while (g.ctrlq.num_free < count * REQ_DESCS)
+   while (g.ctrlq.num_free < count * REQ_DESCS && !g.lost)
       wait_locked();
+   return g.lost ? EIO : 0;
 }
 
 /* Queues r, for which there must be room (wait_room_locked()).  Doesn't
@@ -417,11 +440,17 @@ exec_locked(struct req *r, uint32_t want)
 {
    const uint32_t type = ((struct virtio_gpu_ctrl_hdr *)req_cmd(r))->type;
 
+   const int ret = wait_room_locked(1);
+   if (ret)
+      return ret;
    r->waited = true;
-   wait_room_locked(1);
    queue_locked(r);
-   while (!r->done)
+   while (!r->done && !g.lost)
       wait_locked();
+   if (!r->done) {
+      r->abandoned = true;
+      return EIO;
+   }
 
    const uint32_t resp = req_resp_type(r);
    log_dbg("cmd 0x%x -> 0x%x", type, resp);
@@ -448,7 +477,7 @@ send_locked(struct req *r, uint32_t want)
 
 /* send_locked() of a command without payload beyond its structure, that
  * gets a response without data, once there is room (so it can release the
- * lock).  Returns 0 or ENOMEM.
+ * lock).  Returns 0 or an errno value.
  */
 static int
 send_simple_locked(const void *cmd, size_t size)
@@ -457,7 +486,11 @@ send_simple_locked(const void *cmd, size_t size)
    if (!r)
       return ENOMEM;
    memcpy(req_cmd(r), cmd, size);
-   wait_room_locked(1);
+   const int ret = wait_room_locked(1);
+   if (ret) {
+      req_free(r);
+      return ret;
+   }
    send_locked(r, VIRTIO_GPU_RESP_OK_NODATA);
    return 0;
 }
@@ -527,6 +560,8 @@ drain_locked(void)
    }
    if (count)
       pthread_cond_broadcast(&g.cond);
+   if (g.ctrlq.broken)
+      device_lost_locked("its control queue is broken");
    return count;
 }
 
@@ -584,6 +619,7 @@ gpu_irq_thread(void *arg)
    pthread_mutex_unlock(&g.lock);
 
    unsigned long lost = 0;
+   unsigned polls = 0;
    for (;;) {
       bool interrupted = false;
       if (id != -1) {
@@ -622,6 +658,10 @@ gpu_irq_thread(void *arg)
          (void)vpci_isr(&g.pci);
          completed += drain_locked();
       }
+      /* A device that failed says so in its status, and is idle then. */
+      if (!interrupted && !completed && ++polls % 64 == 0 && !g.lost &&
+          vpci_needs_reset(&g.pci))
+         device_lost_locked("it needs a reset");
       pthread_mutex_unlock(&g.lock);
 
       if (interrupted) {
@@ -1084,6 +1124,7 @@ blob_destroy_locked(struct gpu_ctx *ctx, struct blob *slot)
    const struct blob b = *slot;
    memset(slot, 0, sizeof(*slot));
    slot->shm_fd = -1;
+   b.res->closing++;
 
    /* The context's scanouts must not show a resource it lets go of. */
    resource_hide_locked(b.res_id, ctx);
@@ -1102,6 +1143,8 @@ blob_destroy_locked(struct gpu_ctx *ctx, struct blob *slot)
       .resource_id = b.res_id,
    };
    send_simple_locked(&detach, sizeof(detach));
+   b.res->closing--;
+   pthread_cond_broadcast(&g.cond);
 
    resource_unref_locked(b.res);
 }
@@ -1260,8 +1303,8 @@ gpu_create_blob(struct gpu_ctx *ctx, struct virtgpu_qnx_create_blob *args,
     */
    pthread_mutex_lock(&g.lock);
    if (!ret) {
-      wait_room_locked(3);
-      if (!ctx->initialized || ctx->dead)
+      ret = wait_room_locked(3);
+      if (!ret && (!ctx->initialized || ctx->dead))
          ret = EINVAL;
    }
    uint32_t handle = 0;
@@ -1452,13 +1495,22 @@ gpu_import(struct gpu_ctx *ctx, struct virtgpu_qnx_import *args)
       return ENOMEM;
 
    pthread_mutex_lock(&g.lock);
-   /* Nothing releases the lock after this. */
-   wait_room_locked(1);
-   int ret = 0;
-   struct resource *res = resource_by_token_locked(args->token);
-   if (!res)
+   int ret;
+   struct resource *res;
+   for (;;) {
+      ret = wait_room_locked(1);
+      res = resource_by_token_locked(args->token);
+      /* A blob of this context being closed would detach what is attached
+       * here.
+       */
+      if (ret || !res || !res->closing)
+         break;
+      wait_locked();
+   }
+   /* Nothing releases the lock from here on. */
+   if (!ret && !res)
       ret = ENOENT;
-   else if (!ctx->initialized || ctx->dead)
+   if (!ret && (!ctx->initialized || ctx->dead))
       ret = EINVAL;
 
    uint32_t handle = 0;
@@ -1765,8 +1817,9 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
     * queue are for commands the device answers without waiting for the GPU:
     * work of one client doesn't keep others from maps, flips, or cleanup.
     */
-   wait_room_locked(1 + g.ctrlq.size / REQ_DESCS / 8);
-   if (!ctx->initialized || ctx->dead || args->ring_idx >= ctx->num_rings)
+   ret = wait_room_locked(1 + g.ctrlq.size / REQ_DESCS / 8);
+   if (!ret && (!ctx->initialized || ctx->dead ||
+                args->ring_idx >= ctx->num_rings))
       ret = EINVAL;
    for (uint32_t i = 0; !ret && i < args->sync_count; i++) {
       if (!sync_get(ctx, points[i].handle))
@@ -1947,8 +2000,12 @@ syncs_reached(const void *arg, int *ret)
       if (s->value >= w->points[i].value)
          reached++;
    }
-   return w->args->wait_any ? (reached > 0 || !w->args->sync_count)
-                            : reached == w->args->sync_count;
+   if (w->args->wait_any ? (reached > 0 || !w->args->sync_count)
+                         : reached == w->args->sync_count)
+      return true;
+   if (g.lost)
+      *ret = EIO;
+   return g.lost;
 }
 
 int
@@ -2304,7 +2361,11 @@ show_resource_locked(struct virtgpu_qnx_flip *args, uint32_t sx, uint32_t sy,
       s->src_h = sh;
    }
 
-   wait_room_locked(1);
+   const int ret = wait_room_locked(1);
+   if (ret) {
+      req_free(r);
+      return ret;
+   }
    struct virtio_gpu_resource_flush *cmd = req_cmd(r);
    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
    cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
@@ -2335,6 +2396,10 @@ flip_has_room(const void *arg, int *ret)
       *ret = EBUSY;
       return true;
    }
+   if (g.lost) {
+      *ret = EIO;
+      return true;
+   }
    return !w->s->switching &&
           w->s->flip_seq - w->s->drawn_seq < MAX_FLIPS_PENDING;
 }
@@ -2348,6 +2413,8 @@ flip_drawn(const void *arg, int *ret)
       return true;
    if (w->ctx->dead)
       *ret = EBADF;
+   else if (g.lost)
+      *ret = EIO;
    else if (ctx_token_cancelled_locked(w->ctx, w->token))
       *ret = EINTR;
    return *ret != 0;
