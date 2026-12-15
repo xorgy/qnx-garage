@@ -45,6 +45,7 @@ inc = include_directories('include', 'lib/virtio')
 # there is no PCI server).
 libvirtio = static_library('virtio',
   files('lib/virtio/vpci.c', 'lib/virtio/virtq.c', 'lib/virtio/ecam.c'),
+  c_args : ['-DLOG_NAME="virtio"'],
   include_directories : inc,
   dependencies : [dep_pci, dep_fdt_static])
 dep_virtio = declare_dependency(link_with : libvirtio, include_directories : inc,

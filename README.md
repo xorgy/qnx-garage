@@ -151,6 +151,8 @@ Where things are:
 
 More to read:
 
+- [docs/codelab/](docs/codelab/README.md): **write a QNX 8 device driver, with
+  no board**, step by step
 - [docs/drivers.md](docs/drivers.md): the drivers, their interfaces, and
   devv-virtio-blk against `devb-virtio`
 - [docs/screen.md](docs/screen.md): what Screen asks of a display driver and
