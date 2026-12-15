@@ -27,22 +27,22 @@ Mesa's side (with a copy of `include/virtgpu_qnx.h`):
 
 ## Building Mesa
 
-With this project's cross files and `sdp.ini` (README.md); on QNX,
-Mesa's defaults are Venus and no window system platforms:
+`scripts/build-guest.sh mesa` fetches Mesa, applies `patches/mesa/` and
+builds it in `work/mesa-ARCH`, with this project's cross files; on QNX,
+Mesa's defaults are Venus and no window system platforms.  By hand, in a
+Mesa tree with the patches:
 
 ```sh
 source SDP/qnxsdp-env.sh
-opts="-Dbuildtype=debugoptimized -Dllvm=disabled -Dglx=disabled -Degl=disabled
-  -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dvalgrind=disabled
-  -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled"
-cd MESA
-meson setup build-qnx --cross-file GARAGE/sdp.ini --cross-file GARAGE/cross/x86_64-qnx800.ini $opts
+opts="-Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgles1=disabled
+  -Dgles2=disabled -Dopengl=false -Dvalgrind=disabled -Dlibunwind=disabled
+  -Dlmsensors=disabled -Dzstd=disabled"
+meson setup build-qnx --cross-file GARAGE/work/sdp.ini --cross-file GARAGE/cross/x86_64-qnx800.ini $opts
 ninja -C build-qnx   # src/virtio/vulkan/libvulkan_virtio.so
 ```
 
-(`cross/aarch64-qnx800.ini` for aarch64.)  `vm/deploy-venus.sh x86_64
-MESA/build-qnx` copies the driver to the guest, with its ICD manifest,
-then this project's drivers, tools and tests.
+`vm/deploy-venus.sh x86_64 build-qnx` copies the driver to a running guest,
+with its ICD manifest, then this project's drivers, tools and tests.
 
 ## Testing
 
@@ -146,8 +146,7 @@ about 0.2 ms when it composites one (on the host's GPU, with
 devg-virtgpu's (`vkGetScreenBufferPropertiesQNX`,
 `VkImportScreenBufferInfoQNX`) by the same file descriptor; an image for
 one is made when its (dedicated) memory is, in the buffer's layout.
-`vkscreenbuf` tests it.  `WSI_SCREEN_DEBUG=1` describes swapchains and
-counts what was posted.
+`vkscreenbuf` tests it.
 
 ## Using it from an application
 
@@ -156,15 +155,12 @@ server (`/dev/screen/.config`, from `vk-icds` in Screen's
 `graphics.conf`); it ignores `VK_DRIVER_FILES`.  Without Screen, use the
 Khronos Vulkan-Loader instead, which on QNX finds drivers the way it does
 on Linux (`VK_DRIVER_FILES`, `$XDG_*`, `$HOME/.local/share/vulkan/icd.d`,
-`/etc/vulkan/icd.d`).  It builds for QNX with
-`make -C scripts/qnx/nto/x86_64` (or `aarch64`), once
-`scripts/qnx/common.mk`'s list of sources matches what the loader's
-`loader/CMakeLists.txt` builds (as of 1.4.367 it lists a file the loader
-no longer has).
+`/etc/vulkan/icd.d`).  `scripts/build-guest.sh loader` builds it (with
+`patches/vulkan-loader/`, which brings its QNX build's list of sources up to
+date).
 
-`vm/deploy-venus.sh` installs it (`VULKAN_LOADER=` the
-`libvulkan.so` that build made) as `/data/mesa/lib/libvulkan.so.1`, and
-the driver's manifest in `/etc/vulkan/icd.d`, so applications only need
+The image has it as `/data/mesa/lib/libvulkan.so.1`, and the driver's
+manifest in `/etc/vulkan/icd.d`, so applications only need
 `LD_LIBRARY_PATH=/data/mesa/lib` (or the loader copied to `/usr/lib`).
 Rust's `ash::Entry::load()` and QNX's `vulkaninfo` work unchanged.
 

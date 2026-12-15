@@ -7,13 +7,14 @@
 # Boots the image without a window and checks, in the guest, that the
 # drivers and everything on them work: the services came up by themselves,
 # Vulkan computes and renders, buffers are shared, Screen shows frames,
-# a key typed on the host's side reaches the guest, the disk reads, and
-# annaiki still runs at the end, with nothing dumped.  Then stops the VM.
+# a disk reads right, a key typed on the host's side reaches the guest,
+# services restart, and all of them still run at the end, with nothing
+# dumped.  Then stops the VM.
 # Prints a line for each, and exits 1 if any failed (with what it said).
 source "$(dirname "$0")/common.sh"
 case "${1:-}" in -h|--help) usage; exit ;; esac
 run=$root/scripts/run.sh
-guest() { "$run" ssh "$@"; }
+guest() { timeout 60 "$run" ssh "$@"; }
 out=$(mktemp)
 failed=0
 check() {
@@ -28,8 +29,12 @@ check() {
   fi
 }
 
-"$run" headless
-trap '"$run" stop || true; rm -f "$out" "$out.key"' EXIT
+# a disk for devv-virtio-blk: 64 MiB that can't be guessed
+disk=$work/check-disk
+head -c $((64 << 20)) /dev/urandom >"$disk"
+
+QNX_DATA_DISK=$disk "$run" headless
+trap '"$run" stop || true; rm -f "$out" "$out.key" "$disk"' EXIT
 
 ssh_up() {
   for _ in $(seq 120); do guest true 2>/dev/null && return; sleep 0.5; done
@@ -64,6 +69,23 @@ typed() {
   [ "$bytes" -gt 0 ]
 }
 
+# The disk's bytes through devv-virtio-blk, against what the host wrote.
+disk_reads() {
+  local want got
+  want=$(cksum <"$disk" | cut -d' ' -f1)
+  guest "/data/garage/bin/devv-virtio-blk -d >/data/garage/log/devv-virtio-blk.log 2>&1 </dev/null; waitfor /dev/vblk0 10 ||
+    { cat /data/garage/log/devv-virtio-blk.log; exit 1; }" || return 1
+  got=$(guest "cksum </dev/vblk0" | cut -d' ' -f1)
+  echo "cksum $got, want $want"
+  [ "$got" = "$want" ] || return 1
+  guest "/data/garage/bin/readbench /dev/vblk0 65536 2000; s=\$?; slay -f devv-virtio-blk >/dev/null; exit \$s"
+}
+# Services that go away and come back under those that use them.
+restarts() {
+  guest "/data/garage/services.sh stop input && /data/garage/services.sh start input" || return 1
+  guest "/data/garage/services.sh stop app screen && /data/garage/services.sh start screen app"
+}
+
 check "boots to ssh" ssh_up
 [ $failed = 0 ] || exit 1
 check "the services start by themselves" services_up
@@ -74,7 +96,10 @@ check "the display's modes (displayinfo)" guest /data/garage/bin/displayinfo
 check "a Vulkan swapchain in a Screen window (vkdisplay -s)" guest "$screen; /data/garage/bin/vkdisplay -s -t 3"
 check "Screen buffers in Vulkan (vkscreenbuf)" guest "$screen; /data/garage/bin/vkscreenbuf"
 check "Screen's GPU blitter (blittest)" guest "$screen; cd /data/screen && ./blittest"
+check "a disk's bytes, and 64 KiB reads (devv-virtio-blk)" disk_reads
 check "a key from the host" typed
+check "input, Screen and annaiki restarted" restarts
+check "a key from the host, after that" typed
 check "the same services, after all that" services_up
 check "no core dumps" guest "! ls /data/var/dumper/* 2>/dev/null"
 
