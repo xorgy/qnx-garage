@@ -101,7 +101,7 @@ end.)
    releases it there.  Buffers that aren't the allocator's go to
    `screen-sw.so`, once what's queued is done.  `blittest` checks it
    outside Screen.
-8. **Input** (`screen-input`, `drivers/screen/input.c`, which
+8. **Input** (`screen-input`, `drivers/screen/input*.c`, which
    `vm/screen.sh` starts after Screen): an input provider
    (`SCREEN_INPUT_PROVIDER_CONTEXT`, `screen_inject_event()`) for
    devi-virtio-input's devices.  Keyboards give keyboard events with USB

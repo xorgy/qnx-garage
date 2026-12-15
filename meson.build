@@ -126,7 +126,10 @@ shared_module('screen-virtgpu',
   install : true)
 
 # Screen's input from devi-virtio-input's devices.
-executable('screen-input', files('drivers/screen/input.c'), include_directories : inc,
+executable('screen-input',
+           files('drivers/screen/input.c', 'drivers/screen/input_keys.c',
+                 'drivers/screen/input_touch.c'),
+           include_directories : inc,
            dependencies : [cc.find_library('screen', dirs : [qnx_libdir]), dep_thread],
            link_args : ['-lm'],
            install : true, install_dir : get_option('sbindir'))
