@@ -138,7 +138,8 @@ end.)
    buffers rather than destroying them first, so that Screen shows the
    last frame until the new swapchain posts.  `screen-wm -z MS` (sizes of
    all sorts every MS ms) and `vkdisplay -s -z FRAMES` (`tests/`) test
-   this without a host window.
+   this without a host window.  Like `screen-input`, it waits for Screen
+   at first and when Screen restarts (60 s; `-w SECONDS`).
 
    Screen's display is the largest the host's window can become, so
    that it never has to be scaled up: QEMU's Wayland UI lists in the

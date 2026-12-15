@@ -46,7 +46,8 @@ open_screen(void)
 }
 
 bool
-screen_connect(const char *name, int type, int seconds, screen_context_t *ctx)
+screen_connect(const char *name, int type, int seconds, screen_context_t *ctx,
+               bool *waited)
 {
    unsigned tries = 0;
    struct timespec start, now;
@@ -58,12 +59,15 @@ screen_connect(const char *name, int type, int seconds, screen_context_t *ctx)
          why = strerror(errno);
       } else {
          int count = 0;
-         if (screen_get_context_property_iv(*ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &count))
+         if (screen_get_context_property_iv(*ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &count)) {
             why = strerror(errno);
-         else if (count < 1)
+         } else if (count < 1) {
             why = "it has no display";
-         else
+         } else {
+            if (waited)
+               *waited = tries > 0;
             return true;
+         }
          screen_destroy_context(*ctx);
       }
       *ctx = NULL;

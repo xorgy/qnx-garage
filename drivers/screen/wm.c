@@ -15,11 +15,14 @@
  * (Mesa's VK_QNX_screen_surface), and applications make new ones of the
  * window's size; meanwhile Screen scales what they show.
  *
- *   screen-wm [-v] [-z ms]
+ *   screen-wm [-v] [-w SECONDS] [-z ms]
  *
  * Runs until killed.  -v logs what it does; -z, for testing, acts as if
  * the host's window changed size, to sizes of all sorts, every that many
- * ms.  Needs Screen running, and to be root (a window manager context).
+ * ms.  Needs to be root (a window manager context).  It can start before
+ * Screen: it waits for it up to SECONDS (default 60; 0: as long as it
+ * takes), and exits with 1 if it isn't there by then; when Screen restarts,
+ * it waits for the new one the same way.
  */
 
 #include <devctl.h>
@@ -36,11 +39,13 @@
 
 #include <screen/screen.h>
 
+#include "service.h"
 #include "virtgpu_qnx.h"
 
-#define MAX_WINDOWS 64
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
-#define MAX_DISPLAYS 8
+#define MAX_DISPLAYS VIRTGPU_QNX_MAX_SCANOUTS
+/* How often it looks whether Screen is still there, in ms. */
+#define CHECK_MS 2000
 
 static bool verbose;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; /* screen-wm's state */
@@ -58,52 +63,55 @@ static struct {
 } displays[MAX_DISPLAYS];
 static int display_count;
 
-static screen_window_t windows[MAX_WINDOWS];
-/*
- * Whether each covers what's shown of its display, wherever that goes: one
- * made of the display's size or of what's shown, one that first posted at
- * the display's size, and one there was already as screen-wm started (as
- * it was restarted, say: whatever size the one before left it).
- */
-static bool full[MAX_WINDOWS];
-static int window_count;
-static int64_t started_ms;
-
-static int
-track(screen_window_t win)
-{
-   for (int i = 0; i < window_count; i++) {
-      if (windows[i] == win)
-         return i;
-   }
-   if (window_count == MAX_WINDOWS)
-      return -1;
-   full[window_count] = false;
-   windows[window_count] = win;
-   return window_count++;
-}
+static struct window {
+   screen_window_t win;
+   /*
+    * Whether it covers what's shown of its display, wherever that goes: one
+    * made of the display's size or of what's shown, one that first posted at
+    * the display's size, and one there was already as screen-wm started (as
+    * it was restarted, say: whatever size the one before left it).
+    */
+   bool full;
+} *windows;
+static int window_count, window_cap;
+static int64_t started_ms; /* when it found Screen running */
 
 static int
 window_index(screen_window_t win)
 {
    for (int i = 0; i < window_count; i++) {
-      if (windows[i] == win)
+      if (windows[i].win == win)
          return i;
    }
    return -1;
 }
 
+static int
+track(screen_window_t win)
+{
+   const int i = window_index(win);
+   if (i >= 0)
+      return i;
+   if (window_count == window_cap) {
+      const int cap = window_cap ? window_cap * 2 : 64;
+      struct window *w = realloc(windows, (size_t)cap * sizeof(*w));
+      if (!w) {
+         fprintf(stderr, "screen-wm: no memory for a window: it isn't managed\n");
+         return -1;
+      }
+      windows = w;
+      window_cap = cap;
+   }
+   windows[window_count] = (struct window){.win = win};
+   return window_count++;
+}
+
 static void
 untrack(screen_window_t win)
 {
-   for (int i = 0; i < window_count; i++) {
-      if (windows[i] == win) {
-         --window_count;
-         windows[i] = windows[window_count];
-         full[i] = full[window_count];
-         return;
-      }
-   }
+   const int i = window_index(win);
+   if (i >= 0)
+      windows[i] = windows[--window_count];
 }
 
 /*
@@ -124,8 +132,8 @@ fit(int d, screen_window_t win, const int old[4])
    const int all[4] = {0, 0, displays[d].size[0], displays[d].size[1]};
    const int i = window_index(win);
    if (i >= 0 && (!memcmp(r, old, sizeof(r)) || !memcmp(r, all, sizeof(r))))
-      full[i] = true;
-   if (i < 0 || !full[i] || !memcmp(r, now, sizeof(r)))
+      windows[i].full = true;
+   if (i < 0 || !windows[i].full || !memcmp(r, now, sizeof(r)))
       return;
    if (screen_set_window_property_iv(win, SCREEN_PROPERTY_POSITION, now) ||
        screen_set_window_property_iv(win, SCREEN_PROPERTY_SIZE, now + 2)) {
@@ -145,7 +153,7 @@ static void
 follow(int d, const int old[4])
 {
    for (int i = 0; i < window_count; i++)
-      fit(d, windows[i], old);
+      fit(d, windows[i].win, old);
 }
 
 static int64_t
@@ -163,7 +171,10 @@ set_viewport(int d, const int viewport[4])
                                       (int *)viewport) ||
        screen_set_display_property_iv(displays[d].display, SCREEN_PROPERTY_VIEWPORT_SIZE,
                                       (int *)viewport + 2)) {
-      fprintf(stderr, "screen-wm: display %d's viewport: %s\n", d, strerror(errno));
+      static unsigned failures;
+      if (log_now(&failures))
+         fprintf(stderr, "screen-wm: display %d's viewport: %s (%u so far)\n", d,
+                 strerror(errno), failures);
       return false;
    }
    return true;
@@ -183,17 +194,17 @@ alone(int d, int buffer[2])
    for (int i = 0; i < window_count; i++) {
       screen_display_t on = NULL;
       int r[4] = {0, 0, 0, 0}, vis = 0;
-      if (screen_get_window_property_pv(windows[i], SCREEN_PROPERTY_DISPLAY, (void **)&on) ||
+      if (screen_get_window_property_pv(windows[i].win, SCREEN_PROPERTY_DISPLAY, (void **)&on) ||
           (on && on != displays[d].display) ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_VISIBLE, &vis) || !vis ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_POSITION, r) ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_SIZE, r + 2) ||
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_VISIBLE, &vis) || !vis ||
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_POSITION, r) ||
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_SIZE, r + 2) ||
           r[2] <= 0 || r[3] <= 0)
          continue;
       visible++;
       covers = !memcmp(r, shown, sizeof(r));
       if (covers)
-         screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_BUFFER_SIZE, buffer);
+         screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_BUFFER_SIZE, buffer);
    }
    return visible == 1 && covers && buffer[0] == shown[2] && buffer[1] == shown[3];
 }
@@ -309,12 +320,12 @@ caught_up(int d)
    for (int i = 0; i < window_count; i++) {
       screen_display_t on = NULL;
       int r[4] = {0, 0, 0, 0}, buffer[2] = {0, 0};
-      if (screen_get_window_property_pv(windows[i], SCREEN_PROPERTY_DISPLAY, (void **)&on) ||
+      if (screen_get_window_property_pv(windows[i].win, SCREEN_PROPERTY_DISPLAY, (void **)&on) ||
           (on && on != displays[d].display) ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_POSITION, r) ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_SIZE, r + 2) ||
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_POSITION, r) ||
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_SIZE, r + 2) ||
           memcmp(r, shown, sizeof(r)) ||
-          screen_get_window_property_iv(windows[i], SCREEN_PROPERTY_BUFFER_SIZE, buffer))
+          screen_get_window_property_iv(windows[i].win, SCREEN_PROPERTY_BUFFER_SIZE, buffer))
          continue;
       if (buffer[0] && buffer[1] && (buffer[0] != shown[2] || buffer[1] != shown[3]))
          return false;
@@ -360,38 +371,44 @@ follow_targets(void)
 static void *
 watch_host(void *arg)
 {
-   const int fd = open(VIRTGPU_QNX_PATH, O_RDWR | O_CLOEXEC);
+   int fd = -1;
+   unsigned failures = 0;
    struct virtgpu_qnx_display_info *info = malloc(sizeof(*info));
-   if (fd < 0 || !info) {
-      fprintf(stderr, "screen-wm: %s: %s\n", VIRTGPU_QNX_PATH, strerror(errno));
-      return NULL;
-   }
-   uint32_t generation = 0;
-   for (;;) {
-      if (devctl(fd, DCMD_VIRTGPU_DISPLAY_INFO, info, sizeof(*info), NULL))
-         return NULL;
-      generation = info->generation;
-      pthread_mutex_lock(&lock);
-      for (int d = 0; d < display_count && d < (int)info->count; d++) {
-         const struct virtgpu_qnx_display *h = &info->displays[d];
-         if ((h->flags & VIRTGPU_QNX_DISPLAY_ENABLED) && h->width && h->height) {
-            displays[d].target[0] = (int)h->width;
-            displays[d].target[1] = (int)h->height;
+   while (info) {
+      if (fd < 0)
+         fd = open(VIRTGPU_QNX_PATH, O_RDWR | O_CLOEXEC);
+      int err = fd < 0 ? errno : 0;
+      if (!err)
+         err = devctl(fd, DCMD_VIRTGPU_DISPLAY_INFO, info, sizeof(*info), NULL);
+      if (!err) {
+         pthread_mutex_lock(&lock);
+         for (int d = 0; d < MAX_DISPLAYS && d < (int)info->count; d++) {
+            const struct virtgpu_qnx_display *h = &info->displays[d];
+            if ((h->flags & VIRTGPU_QNX_DISPLAY_ENABLED) && h->width && h->height) {
+               displays[d].target[0] = (int)h->width;
+               displays[d].target[1] = (int)h->height;
+            }
          }
+         bool waiting = follow_targets();
+         waiting |= reapply_viewports();
+         pthread_mutex_unlock(&lock);
+         struct virtgpu_qnx_wait_display wait = {
+            .generation = info->generation,
+            .timeout_ns = waiting ? 4000000 : UINT64_MAX,
+         };
+         err = devctl(fd, DCMD_VIRTGPU_WAIT_DISPLAY, &wait, sizeof(wait), NULL);
+         if (!err || err == ETIMEDOUT || err == EINTR)
+            continue;
       }
-      bool waiting = follow_targets();
-      waiting |= reapply_viewports();
-      pthread_mutex_unlock(&lock);
-      struct virtgpu_qnx_wait_display wait = {
-         .generation = generation,
-         .timeout_ns = waiting ? 4000000 : UINT64_MAX,
-      };
-      const int ret = devctl(fd, DCMD_VIRTGPU_WAIT_DISPLAY, &wait, sizeof(wait), NULL);
-      if (ret && ret != ETIMEDOUT && ret != EINTR) {
-         fprintf(stderr, "screen-wm: waiting for the displays: %s\n", strerror(ret));
-         return NULL;
-      }
+      if (log_now(&failures))
+         fprintf(stderr, "screen-wm: %s: %s (the host's window isn't followed)\n",
+                 VIRTGPU_QNX_PATH, strerror(err));
+      if (fd >= 0)
+         close(fd);
+      fd = -1;
+      sleep(1);
    }
+   return NULL;
 }
 
 /* -z: the host's window changes size every that many ms */
@@ -419,54 +436,122 @@ fake_host(void *arg)
    return NULL;
 }
 
-int
-main(int argc, char **argv)
+/* Connects to Screen, waiting for it as long as wait_s; false (logged) if it
+ * can't.  again: not the first time (Screen restarted).
+ */
+static bool
+connect_screen(int wait_s, bool again, screen_event_t *ev)
 {
-   int opt, fake_ms = 0;
-   while ((opt = getopt(argc, argv, "vz:")) != -1) {
-      if (opt == 'v') {
-         verbose = true;
-      } else if (opt == 'z') {
-         fake_ms = atoi(optarg);
-      } else {
-         fprintf(stderr, "usage: %s [-v] [-z ms]\n", argv[0]);
-         return 2;
-      }
-   }
-   setvbuf(stdout, NULL, _IOLBF, 0);
-   started_ms = now_ms();
+   bool waited;
+   if (!screen_connect("screen-wm", SCREEN_WINDOW_MANAGER_CONTEXT, wait_s, &ctx, &waited))
+      return false;
+   /* (windows of a Screen that just started weren't sized by a screen-wm
+    * before this one) */
+   started_ms = waited || again ? INT64_MIN / 2 : now_ms();
 
-   screen_display_t list[MAX_DISPLAYS];
-   screen_event_t ev;
-   if (screen_create_context(&ctx, SCREEN_WINDOW_MANAGER_CONTEXT) ||
-       screen_get_context_property_iv(ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &display_count) ||
-       display_count < 1 || display_count > MAX_DISPLAYS ||
+   int count = 0;
+   screen_display_t *list = NULL;
+   if (screen_get_context_property_iv(ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &count) || count < 1 ||
+       !(list = calloc((size_t)count, sizeof(*list))) ||
        screen_get_context_property_pv(ctx, SCREEN_PROPERTY_DISPLAYS, (void **)list) ||
-       screen_create_event(&ev)) {
-      fprintf(stderr, "screen-wm: no Screen window manager context: %s\n", strerror(errno));
-      return 1;
+       screen_create_event(ev)) {
+      fprintf(stderr, "screen-wm: Screen's displays: %s\n", strerror(errno));
+      free(list);
+      return false;
    }
-   for (int i = 0; i < display_count; i++) {
+   printf("screen-wm: %d display%s\n", count, count == 1 ? "" : "s");
+   if (count > MAX_DISPLAYS) {
+      fprintf(stderr, "screen-wm: the first %d are managed\n", MAX_DISPLAYS);
+      count = MAX_DISPLAYS;
+   }
+   pthread_mutex_lock(&lock);
+   for (int i = 0; i < count; i++) {
+      /* (the host's window, if it's said already, stays as it is) */
+      const int target[2] = {displays[i].target[0], displays[i].target[1]};
+      memset(&displays[i], 0, sizeof(displays[i]));
+      memcpy(displays[i].target, target, sizeof(target));
       displays[i].display = list[i];
       screen_get_display_property_iv(list[i], SCREEN_PROPERTY_SIZE, displays[i].size);
       displays[i].shown[2] = displays[i].size[0];
       displays[i].shown[3] = displays[i].size[1];
    }
-   printf("screen-wm: %d display%s\n", display_count, display_count == 1 ? "" : "s");
-   pthread_t watcher;
-   if (fake_ms > 0)
-      pthread_create(&watcher, NULL, fake_host, (void *)(intptr_t)fake_ms);
-   else
-      pthread_create(&watcher, NULL, watch_host, NULL);
+   display_count = count;
+   follow_targets();
+   pthread_mutex_unlock(&lock);
+   free(list);
+   return true;
+}
 
+/* Screen exited: waits for the next one. */
+static bool
+reconnect_screen(int wait_s, screen_event_t *ev)
+{
+   fprintf(stderr, "screen-wm: Screen exited\n");
+   pthread_mutex_lock(&lock);
+   display_count = 0; /* (so that watch_host() leaves Screen alone) */
+   window_count = 0;
+   pthread_mutex_unlock(&lock);
+   screen_destroy_event(*ev);
+   screen_destroy_context(ctx);
+   return connect_screen(wait_s, true, ev);
+}
+
+int
+main(int argc, char **argv)
+{
+   int opt, fake_ms = 0, wait_s = SERVICE_WAIT_S;
+   while ((opt = getopt(argc, argv, "vw:z:")) != -1) {
+      if (opt == 'v') {
+         verbose = true;
+      } else if (opt == 'z') {
+         fake_ms = atoi(optarg);
+      } else if (opt == 'w') {
+         wait_s = atoi(optarg);
+      } else {
+         fprintf(stderr, "usage: %s [-v] [-w SECONDS] [-z ms]\n", argv[0]);
+         return 2;
+      }
+   }
+   setvbuf(stdout, NULL, _IOLBF, 0);
+
+   screen_event_t ev;
+   if (!connect_screen(wait_s, false, &ev))
+      return 1;
+   pthread_t watcher;
+   const int err = fake_ms > 0
+      ? pthread_create(&watcher, NULL, fake_host, (void *)(intptr_t)fake_ms)
+      : pthread_create(&watcher, NULL, watch_host, NULL);
+   if (err) {
+      fprintf(stderr, "screen-wm: no thread to follow the host's window: %s\n", strerror(err));
+      return 1;
+   }
+
+   int64_t check = now_ms() + CHECK_MS;
+   unsigned failures = 0;
    for (;;) {
       pthread_mutex_lock(&lock);
       const bool pending = reapply_viewports();
       pthread_mutex_unlock(&lock);
-      if (screen_get_event(ctx, ev, pending ? 4000000 : (uint64_t)-1)) {
-         fprintf(stderr, "screen-wm: screen_get_event: %s\n", strerror(errno));
-         return 1;
+      const int why =
+         screen_get_event(ctx, ev, pending ? 4000000 : CHECK_MS * 1000000ull) ? errno : 0;
+      const bool failed = why && why != ETIMEDOUT && why != EINTR;
+      if (failed || now_ms() >= check) {
+         if (screen_gone()) {
+            if (!reconnect_screen(wait_s, &ev))
+               return 1;
+            check = now_ms() + CHECK_MS;
+            continue;
+         }
+         check = now_ms() + CHECK_MS;
       }
+      if (failed) {
+         if (log_now(&failures))
+            fprintf(stderr, "screen-wm: screen_get_event: %s (%u so far)\n", strerror(why),
+                    failures);
+         usleep(100000);
+      }
+      if (why)
+         continue;
       int type = SCREEN_EVENT_NONE;
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_TYPE, &type);
       screen_window_t win = NULL;
@@ -481,7 +566,7 @@ main(int argc, char **argv)
                 * as it starts, at once)
                 */
                if (i >= 0 && now_ms() - started_ms < 500)
-                  full[i] = true;
+                  windows[i].full = true;
                if (verbose)
                   printf("screen-wm: a window (%d)\n", window_count);
             }

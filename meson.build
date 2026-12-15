@@ -135,7 +135,8 @@ executable('screen-input',
            install : true, install_dir : get_option('sbindir'))
 
 # Screen following the host window: its window manager.
-executable('screen-wm', files('drivers/screen/wm.c'), include_directories : inc,
+executable('screen-wm', files('drivers/screen/wm.c', 'drivers/screen/service.c'),
+           include_directories : inc,
            dependencies : [cc.find_library('screen', dirs : [qnx_libdir]), dep_thread],
            install : true, install_dir : get_option('sbindir'))
 

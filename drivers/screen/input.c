@@ -502,7 +502,7 @@ find_devices(void)
 static bool
 connect_screen(int wait_s)
 {
-   if (!screen_connect("screen-input", SCREEN_INPUT_PROVIDER_CONTEXT, wait_s, &ctx))
+   if (!screen_connect("screen-input", SCREEN_INPUT_PROVIDER_CONTEXT, wait_s, &ctx, NULL))
       return false;
    int count = 0;
    screen_display_t *displays = NULL;

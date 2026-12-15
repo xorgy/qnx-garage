@@ -30,9 +30,11 @@ log_now(unsigned *count)
 /*
  * Makes a context of that type in Screen, waiting for Screen to run and to
  * have a display, at most that many seconds (0: forever); name is for the
- * log.  False, having said why, if it isn't there by then.
+ * log.  False, having said why, if it isn't there by then.  Whether it had
+ * to wait (Screen started just now), in waited, if not NULL.
  */
-bool screen_connect(const char *name, int type, int seconds, screen_context_t *ctx);
+bool screen_connect(const char *name, int type, int seconds, screen_context_t *ctx,
+                    bool *waited);
 
 /* Whether the Screen that the last screen_connect() found has exited (its
  * contexts are then no use): false too where that can't be told.
