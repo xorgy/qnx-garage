@@ -74,6 +74,12 @@ executable('devv-virtio-blk',
   dependencies : dep_virtio,
   install : true, install_dir : get_option('sbindir'))
 
+# The codelab's driver (docs/codelab/README.md).
+executable('devr-virtio-rng',
+  files('docs/codelab/devr-virtio-rng.c'),
+  c_args : ['-DLOG_NAME="devr-virtio-rng"'],
+  dependencies : dep_virtio)
+
 # Benchmarks, for what the system's I/O and memory calls cost.
 foreach t : ['readbench', 'mapbench', 'qsample']
   executable(t, files('tools' / t + '.c'), install : true)
