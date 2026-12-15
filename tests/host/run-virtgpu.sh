@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: ISC
 #
 # Builds and runs, on the build machine, the tests of devg-virtgpu's parts
-# that need no QNX:
+# that need no QNX, or little enough of it to stand in for (stub/):
 #
 #   tests/host/run-virtgpu.sh
 set -eu
@@ -17,3 +17,8 @@ ${CC:-cc} $flags -o "$out/virtq" "$top/tests/host/virtq_test.c" "$top/lib/virtio
 "$out/virtq"
 ${CC:-cc} $flags -o "$out/edid" "$top/tests/host/edid_test.c" "$top/drivers/virtgpu/edid.c"
 "$out/edid"
+# (The requests of the device that fails are leaked on purpose.)
+${CC:-cc} $flags -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers \
+   -pthread -o "$out/gpu" "$top/tests/host/gpu_test.c" "$top/drivers/virtgpu/edid.c" \
+   "$top/lib/virtio/virtq.c"
+ASAN_OPTIONS=detect_leaks=0 timeout 300 "$out/gpu"

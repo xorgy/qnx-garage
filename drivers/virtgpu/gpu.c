@@ -2154,7 +2154,7 @@ query_display_locked(uint32_t i, const struct virtio_gpu_display_one *mode,
       const size_t size = edid.size < sizeof(edid.edid) ? edid.size
                                                         : sizeof(edid.edid);
       if (!edid_parse(edid.edid, size, d))
-         log_err("display %u: invalid EDID", i);
+         log_err_counted("display %u: invalid EDID", i);
    }
    /* The device's idea of the mode wins over the EDID's. */
    if (!d->mode_count || d->modes[0].width != d->width ||
