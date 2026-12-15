@@ -1,0 +1,14 @@
+# A trip between St. Johns and Ann Arbor, Michigan, both ways: US 127, I-96
+# and US 23.
+name = "annarbor"
+place = "St. Johns to Ann Arbor, Michigan"
+
+[trip]
+ends = [[-84.5592, 43.0011], [-83.7060, 42.3025]]
+# Planned on this routing file (under osm-proc) once; kept as trip.json.
+plan_with = "michigan.akr"
+# Sites within this many metres of the trip are the area's.
+corridor = 150
+# Roads are fetched this far from it, so roads leading in carry their
+# guidance from before it.
+reach = 1200

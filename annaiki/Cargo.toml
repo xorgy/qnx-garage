@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "ISC"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc"] }
+memmap2 = "0.9"
+zstd = "0.13"
+
+[profile.release]
+debug = 1
+codegen-units = 4
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Integration test fixtures run the toolchain.
+[profile.dev.package.annaiki-tilegen]
+opt-level = 2
+
+# libloading and memmap2 as released but for QNX 8 (target_os "qnx"), until
+# upstream releases support for it: see patches/README.md.
+[patch.crates-io]
+libloading = { path = "patches/libloading" }
+memmap2 = { path = "patches/memmap2" }

@@ -1,0 +1,13 @@
+# St. Johns, Michigan: French Rd to the north, S Chandler Rd to the east,
+# W Taft Rd to the south, S Francis Rd to the west.
+name = "stjohns"
+place = "St. Johns, Michigan"
+bbox = [-84.6615, 42.9565, -84.4830, 43.0605]
+# Data is fetched this far beyond the box (degrees), so roads leading in
+# carry their guidance from before it.
+margin = 0.04
+
+# Roads looked at first: matched against a road's ref, or its name.
+[focus]
+refs = ["US 127", "US 127 BUS", "M 21"]
+names = ["Old US-27", "Townsend Road", "Lansing Street", "Clinton Avenue", "Whittmore Street", "State Street", "State Road"]

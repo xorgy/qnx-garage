@@ -1,0 +1,23 @@
+[package]
+name = "annaiki-itest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chigou = { path = "../chigou" }
+pluscode = { path = "../pluscode" }
+annaiki = { path = "../viewer" }
+annaiki-format = { path = "../format" }
+annaiki-route = { path = "../route" }
+annaiki-search = { path = "../search" }
+annaiki-tilegen = { path = "../tilegen" }
+memmap2.workspace = true
+png = "0.18"
+zune-jpeg = "=0.5.15"
+zstd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+annaiki-kokoro = { path = "../kokoro" }
+annaiki-whisper = { path = "../whisper" }

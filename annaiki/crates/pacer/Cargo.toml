@@ -1,0 +1,13 @@
+[package]
+name = "annaiki-pacer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["vulkan"]
+vulkan = ["dep:ash", "dep:libc"]
+
+[dependencies]
+ash = { version = "0.38", optional = true }
+libc = { version = "0.2", optional = true }

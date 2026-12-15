@@ -1,0 +1,12 @@
+[package]
+name = "annaiki-route"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+annaiki-format = { path = "../format" }
+bytemuck.workspace = true
+rayon = "1.11"
+memmap2.workspace = true
+libc = "0.2"

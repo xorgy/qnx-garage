@@ -1,0 +1,23 @@
+[package]
+name = "annaiki-tilegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+annaiki-format = { path = "../format" }
+annaiki-route = { path = "../route" }
+annaiki-search = { path = "../search" }
+bytemuck.workspace = true
+memmap2.workspace = true
+zstd.workspace = true
+osmpbf = { version = "0.3.8", default-features = false, features = ["rust-zlib"] }
+rayon = "1.11"
+earcut = "0.4"
+foldhash = "0.2"
+harfrust = "0.12"
+libc = "0.2"
+skrifa = "0.44"
+usvg = "0.48"
+norad = { version = "0.19", features = ["kurbo"] }
+kurbo = "0.13"

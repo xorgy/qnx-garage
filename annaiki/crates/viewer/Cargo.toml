@@ -1,0 +1,46 @@
+[package]
+name = "annaiki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chigou = { path = "../chigou" }
+pluscode = { path = "../pluscode" }
+annaiki-format = { path = "../format" }
+annaiki-route = { path = "../route" }
+annaiki-search = { path = "../search" }
+annaiki-pacer = { path = "../pacer" }
+annaiki-pager = { path = "../pager" }
+ash = "0.38"
+bytemuck.workspace = true
+memmap2.workspace = true
+zstd.workspace = true
+libc = "0.2"
+png = "0.18"
+harfrust = "0.12"
+skrifa = "0.44"
+fontique = "0.12"
+ab_glyph_rasterizer = "0.1"
+unicode-segmentation = "1"
+color = "0.3.3"
+foldhash = "0.2"
+
+[target.'cfg(not(any(target_os = "macos", target_os = "qnx")))'.dependencies]
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+xkbcommon = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+annaiki-kokoro = { path = "../kokoro" }
+annaiki-whisper = { path = "../whisper" }
+pipewire = "=0.10.1"
+
+[target.'cfg(target_os = "qnx")'.dependencies]
+annaiki-tcache = { path = "../tcache" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"

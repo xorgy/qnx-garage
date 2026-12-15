@@ -1,0 +1,15 @@
+[package]
+name = "annaiki-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+annaiki-format = { path = "../format" }
+annaiki-route = { path = "../route" }
+chigou = { path = "../chigou" }
+pluscode = { path = "../pluscode" }
+bytemuck.workspace = true
+memmap2.workspace = true
+zstd.workspace = true
+libc = "0.2"
