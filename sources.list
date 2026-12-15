@@ -1,0 +1,7 @@
+# The projects this one builds on: name, git URL, revision.  Each is fetched
+# at its revision by scripts/fetch.sh, which then applies patches/NAME/*.patch.
+# License: see patches/README.md.
+qemu https://gitlab.com/qemu-project/qemu.git f71afb409a87c4ecd0f9d63a5963eb645dfab780
+mesa https://gitlab.freedesktop.org/mesa/mesa.git 38377311965f94287e6b90f6b264861582cb5428
+vulkan-loader https://github.com/KhronosGroup/Vulkan-Loader.git f61c41f6b4c0a2fa3d2b900ab690febbf3235172
+vulkan-headers https://github.com/KhronosGroup/Vulkan-Headers.git 88487f687f3100ebe1d3559a8a34d971ee85b977

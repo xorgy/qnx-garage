@@ -290,7 +290,7 @@ allocator or WFD driver contract):
   loads modules from `LD_LIBRARY_PATH`; with `screen-debug.so` there, it
   serves its state in `/dev/screen`.
 - `VIRTGPU_SCREEN_TRACE=1` in Screen's environment logs what Screen asks
-  of the modules (`QNX_SCREEN_ENV=VIRTGPU_SCREEN_TRACE=1 vm/screen.sh`;
+  of the modules (`SCREEN_ENV=VIRTGPU_SCREEN_TRACE=1 vm/screen.sh`;
   2 for every call); `VIRTGPU_SCREEN_STATS=1`, how long its flips take,
   every 300.  Tracing slows Screen enough to change its timing.
   `screen -vv` logs clients' requests and Screen's blits to slog2.
