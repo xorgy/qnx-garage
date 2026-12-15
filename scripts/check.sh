@@ -83,6 +83,8 @@ disk_reads() {
 # Services that go away and come back under those that use them.
 restarts() {
   guest "/data/garage/services.sh stop input && /data/garage/services.sh start input" || return 1
+  # all that Screen has, from nothing
+  guest "/data/garage/services.sh stop app screen && /data/garage/services.sh start screen app" || return 1
   # Screen alone, as if it had crashed: the others find the next one
   guest "/data/garage/services.sh stop app; slay -f screen; sleep 1; /data/garage/services.sh start screen app" || return 1
   sleep 3

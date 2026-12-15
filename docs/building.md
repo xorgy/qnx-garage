@@ -28,6 +28,7 @@ export QNX_SSH_KEY=$PWD/work/id_ed25519
 scripts/build-guest.sh drivers && vm/deploy.sh   # drivers, tools and tests
 scripts/build-guest.sh mesa && vm/deploy-venus.sh
 vm/screen.sh                                     # Screen and its modules
+scripts/build-guest.sh annaiki && vm/deploy-annaiki.sh   # (docs/annaiki.md)
 scripts/run.sh ssh /data/garage/services.sh start app
 ```
 

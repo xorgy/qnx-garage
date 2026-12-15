@@ -75,10 +75,12 @@ start_screen() {
     up screen /dev/screen || return 1
   fi
   # (these wait for what they need, and outlive it: they may be up already)
-  running screen-wm ||
+  if ! running screen-wm; then
     LD_LIBRARY_PATH=$screen ./screen-wm $SCREEN_WM_OPTS >$log/screen-wm.log 2>&1 </dev/null &
-  running screen-input ||
+  fi
+  if ! running screen-input; then
     LD_LIBRARY_PATH=$screen ./screen-input >$log/screen-input.log 2>&1 </dev/null &
+  fi
 }
 
 # With Screen, annaiki loads QNX's own Vulkan loader, which finds Venus by

@@ -2,3 +2,5 @@
 /work/
 /sdp.ini
 __pycache__/
+# the maps, decompressed
+/maps/*.ak?

@@ -28,7 +28,7 @@ hands the guest's buffers to the compositor and paces the guest by when they
 were shown, variable refresh rates included.
 
 [annaiki](annaiki/), a map renderer and navigator in Rust and Vulkan, runs on
-all of it.
+all of it.  Its source is here too, whole.
 
 ## Quick start
 
@@ -73,6 +73,22 @@ all passed
 `tests/host/run-virtgpu.sh` and `tests/host/run-blkinput.sh` test the
 drivers on the build machine, against stand-ins for QNX and the device, with
 sanitizers: no guest, and no GPU.
+
+### annaiki by itself
+
+`scripts/build-guest.sh annaiki` builds only the application, from `annaiki/`,
+and `vm/deploy-annaiki.sh` puts it in the running guest.  It also runs on
+Linux, with the map in `maps/`:
+
+```sh
+zstd -d maps/stjohns.ak?.zst
+cd annaiki && cargo run --release -p annaiki -- ../maps/stjohns.akt
+```
+
+[docs/annaiki.md](docs/annaiki.md) has both in full: what they need, options,
+tests, and other maps.
+
+### The running guest
 
 `scripts/run.sh ssh` gives a shell in the guest, `scripts/run.sh log` what its
 services say, and `scripts/run.sh stop` ends it.
@@ -160,6 +176,8 @@ More to read:
 - [docs/venus.md](docs/venus.md): Vulkan on QNX: displays, Screen windows,
   direct scanout
 - [docs/qnx-notes.md](docs/qnx-notes.md): notes on QNX 8 for driver writers
+- [docs/annaiki.md](docs/annaiki.md): building and running annaiki, on QNX and
+  on Linux
 - [docs/building.md](docs/building.md): working on one part at a time, and
   every setting
 - [docs/provenance.md](docs/provenance.md): what's new here, and what it

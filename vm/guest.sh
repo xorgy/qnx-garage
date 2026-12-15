@@ -14,8 +14,15 @@ guest_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLe
 [ "${QNX_SSH_KEY:-}" ] && guest_opts+=(-i "$QNX_SSH_KEY" -o IdentitiesOnly=yes)
 guest() { ssh "${guest_opts[@]}" -p "$guest_port" root@127.0.0.1 "$@"; }
 
-# guest_copy DIR TO: DIR's contents, into TO there.
+# guest_copy DIR TO: DIR's contents, into TO there.  (A program's file stays
+# busy for a moment after it has ended, and can't be replaced: tries again.)
 guest_copy() {
+  local try
   guest "mkdir -p $2"
+  for try in $(seq 20); do
+    scp -q -r "${guest_opts[@]}" -P "$guest_port" "$1"/* "root@127.0.0.1:$2/" 2>/dev/null && return
+    sleep 0.25
+  done
+  # once more, to say why
   scp -q -r "${guest_opts[@]}" -P "$guest_port" "$1"/* "root@127.0.0.1:$2/"
 }
