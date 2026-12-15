@@ -966,7 +966,8 @@ device_init(unsigned instance, unsigned max_queues)
    if (ret)
       return ret;
    const uint64_t f = g.pci.features;
-   if (!g.pci.device_cfg || g.pci.device_cfg_len < 40) {
+   /* (the rest of it comes with features, and reads as zeros without) */
+   if (!g.pci.device_cfg || g.pci.device_cfg_len < sizeof(g.sectors)) {
       log_err("the device has no configuration");
       vpci_fail(&g.pci);
       return EIO;
