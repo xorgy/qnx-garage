@@ -8,6 +8,11 @@ from OpenStreetMap data.
 License (https://opendatacommons.org/licenses/odbl/1-0/); see
 https://www.openstreetmap.org/copyright.
 
+The highway signs' lettering in it is from the Roadgeek 2014 fonts
+(https://github.com/sammdot/roadgeek-fonts), copyright (c) 2015 Sammi De
+Guzman, under the MIT license; the other labels' is from Noto Sans, under the
+SIL Open Font License.
+
 To make others, from any OpenStreetMap extract (`.osm.pbf`, as
 https://download.geofabrik.de/ has them), in `annaiki/` on the host:
 

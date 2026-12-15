@@ -167,7 +167,7 @@ More to read:
 
 ISC ([LICENSE](LICENSE)), except:
 
-- `annaiki/`: ISC (`annaiki/LICENSE`), except, with their own licenses,
+- in `annaiki/` (ISC too), with their own licenses,
   `annaiki/patches/libloading` (ISC) and `annaiki/patches/memmap2` (MIT or
   Apache-2.0); and, under Apache-2.0
   (`annaiki/patches/memmap2/LICENSE-APACHE` has its text), the test data in
@@ -177,7 +177,8 @@ ISC ([LICENSE](LICENSE)), except:
   [misaki](https://github.com/hexgrad/misaki)
 - `patches/`: each the license of the project it changes: QEMU
   GPL-2.0-or-later, Mesa MIT, the Vulkan loader Apache-2.0
-- `maps/`: OpenStreetMap data, © OpenStreetMap contributors, ODbL
+- `maps/`: OpenStreetMap data, © OpenStreetMap contributors, ODbL, with
+  lettering from the Roadgeek fonts, MIT (`maps/README.md`)
 
 QNX, and QNX Screen, are BlackBerry's and aren't here: the image is made from
 your own SDP, and its license doesn't let you pass the image on.  This project
