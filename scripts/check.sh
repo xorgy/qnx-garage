@@ -83,7 +83,11 @@ disk_reads() {
 # Services that go away and come back under those that use them.
 restarts() {
   guest "/data/garage/services.sh stop input && /data/garage/services.sh start input" || return 1
-  guest "/data/garage/services.sh stop app screen && /data/garage/services.sh start screen app"
+  # Screen alone, as if it had crashed: the others find the next one
+  guest "/data/garage/services.sh stop app; slay -f screen; sleep 1; /data/garage/services.sh start screen app" || return 1
+  sleep 3
+  guest "grep -q 'Screen is back' /data/garage/log/screen-input.log || { cat /data/garage/log/screen-input.log; exit 1; }
+    [ \$(pidin -p screen-input -f a | sort -u | wc -l) = 2 ] || { echo 'more than one screen-input'; exit 1; }"
 }
 
 check "boots to ssh" ssh_up
