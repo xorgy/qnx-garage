@@ -90,7 +90,7 @@ uint8_t *data = dma_alloc(SLOTS * SLOT_SIZE, &phys);
 The device knows nothing of our virtual addresses, and what it writes must be
 in one piece as it sees it.  `dma_alloc()` is an `mmap()` with
 `MAP_PHYS | MAP_ANON | MAP_SHARED`, which on QNX gives physically contiguous
-memory, and a `mem_offset64()`, which says where that is.
+memory, and a `mem_offset()`, which says where that is.
 
 We cut the memory in eight *slots*, so that eight clients can read at once.
 Each remembers whom it's for:
