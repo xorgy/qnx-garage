@@ -20,7 +20,8 @@ scripts/build-guest.sh annaiki
 
 It takes a minute or so, and leaves the program and its fonts in
 `work/annaiki/qnx/stage/`.  Then either make an image with it, which starts it
-at boot (the drivers, Mesa and the loader must be built, too):
+at boot (the README's other builds must be done, too: QEMU, the drivers, Mesa and the
+loader):
 
 ```sh
 scripts/build-image.sh && scripts/run.sh
@@ -37,17 +38,20 @@ scripts/run.sh ssh cat /data/garage/log/annaiki.log  # what it says
 
 What it needs:
 
-- the SDP's `qcc`, for the C in two of its crates, and to link;
+- the SDP's `qcc`, for the C in one of its crates (zstd), and to link;
 - the Rust nightly above: QNX 8 (`x86_64-pc-qnx`) has no prebuilt standard
   library, so it's built along, from `rust-src`.  `ANNAIKI_QNX_TOOLCHAIN`
   names another;
 - `glslc` (shaderc), for its shaders;
+- git, Meson, Ninja, make and Python 3, which `scripts/build-guest.sh` checks
+  for whatever it builds;
 - Noto Sans on the build machine, found with `fc-list`: QNX has no font
   service, so the fonts go with the program.  `ANNAIKI_QNX_FONTS` lists other
   files, the interface's first.
 
-`scripts/build-guest.sh` runs `annaiki/qnx/build.sh`, which works alone too;
-what it builds then goes to `annaiki/target/qnx/stage/`.
+`scripts/build-guest.sh` runs `annaiki/qnx/build.sh`, which works alone too, with
+`ANNAIKI_QNX_TOOLCHAIN=nightly-2026-10-30` set (else it takes rustup's
+`nightly`); what it builds then goes to `annaiki/target/qnx/stage/`.
 
 ### Options
 
@@ -55,8 +59,12 @@ On the image, `ANNAIKI_ARGS` sets them (default `--scale 1.5`), and a
 different map can take the place of `maps/`'s:
 
 ```sh
-ANNAIKI_ARGS="--scale 1.5 --theme night" scripts/build-image.sh ~/maps/michigan.akt
+ANNAIKI_ARGS="--scale 1.5 --theme night" scripts/build-image.sh ~/maps/area.akt
 ```
+
+The map's files (`.akt`, `.akr`, `.aks`) must fit, uncompressed, in the
+image's data partition of 512 MB, with the rest.  Larger ones go on a data
+disk (`annaiki/qnx/mkdata.sh`, `annaiki/qnx/run.sh`).
 
 A simulated drive with guidance, on the map here:
 
@@ -68,8 +76,8 @@ vm/deploy-annaiki.sh --scale 1.5 --route-from -84.5592,43.0011 \
 For a real position, have it ask a `gpsd` on the build machine, which the
 guest sees at 10.0.2.2: `--gpsd 10.0.2.2:2947`.
 
-[`annaiki/README.md`](../annaiki/README.md) has every option, the controls,
-and how it all works.
+[`annaiki/README.md`](../annaiki/README.md) has the options, the controls,
+and how it all works; run without arguments, annaiki lists every option.
 
 ### Where the port is
 

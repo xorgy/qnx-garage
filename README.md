@@ -99,7 +99,7 @@ services say, and `scripts/run.sh stop` ends it.
 |---|---|
 | QNX | SDP 8.0 (free for non-commercial use with [QNX Everywhere](https://www.qnx.com/developers/qnx-everywhere/)) |
 | target | QEMU: x86_64 under KVM, or aarch64 (`virt`; tested emulated, on x86_64), without annaiki |
-| toolchain | the SDP's `qcc`, gcc 12.2.0; for annaiki, Rust `nightly-2026-10-30` with `rust-src` |
+| toolchain | the SDP's gcc 12.2.0 (`ntox86_64-gcc`, and `qcc`); for annaiki, Rust `nightly-2026-10-30` with `rust-src` |
 | host | Linux, x86_64, KVM (`/dev/kvm`), a Wayland compositor, and a GPU whose Vulkan driver [Venus supports](https://docs.mesa3d.org/drivers/venus.html) (RADV, ANV, NVIDIA 570 and later, ...) |
 
 From the QNX Software Center, besides `com.qnx.qnx800` itself:
