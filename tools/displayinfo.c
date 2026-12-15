@@ -112,7 +112,7 @@ main(int argc, char **argv)
          return 1;
       }
       /* the base block and its extensions, without the device's padding */
-      size_t size = edid.size;
+      size_t size = edid.size < sizeof(edid.edid) ? edid.size : sizeof(edid.edid);
       if (size >= 128 && (size_t)(edid.edid[126] + 1) * 128 <= size)
          size = (size_t)(edid.edid[126] + 1) * 128;
       fwrite(edid.edid, 1, size, stdout);

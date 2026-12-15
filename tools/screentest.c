@@ -90,8 +90,9 @@ main(int argc, char **argv)
       die("screen_create_context");
    int ndisplays = 0;
    screen_get_context_property_iv(ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &ndisplays);
-   screen_display_t displays[4];
-   if (ndisplays < 1 || screen_get_context_property_pv(ctx, SCREEN_PROPERTY_DISPLAYS, (void **)displays))
+   screen_display_t *displays = calloc(ndisplays > 0 ? (size_t)ndisplays : 1, sizeof(*displays));
+   if (ndisplays < 1 || !displays ||
+       screen_get_context_property_pv(ctx, SCREEN_PROPERTY_DISPLAYS, (void **)displays))
       die("no displays");
    int dsize[2];
    screen_get_display_property_iv(displays[0], SCREEN_PROPERTY_SIZE, dsize);
