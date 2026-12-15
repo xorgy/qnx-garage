@@ -17,6 +17,17 @@ extern int log_verbosity;
 #endif
 
 #define log_err(fmt, ...) fprintf(stderr, LOG_NAME ": " fmt "\n", ##__VA_ARGS__)
+/* For what can go on and on (a client's mistakes, or the device's): logs the
+ * 1st, 2nd, 4th, 8th... time it happens here, with the count.
+ */
+#define log_err_counted(fmt, ...)                                            \
+   do {                                                                      \
+      static unsigned count_;                                                \
+      const unsigned n_ = __atomic_add_fetch(&count_, 1, __ATOMIC_RELAXED);  \
+      if (!(n_ & (n_ - 1)))                                                  \
+         fprintf(stderr, LOG_NAME ": " fmt " (%u so far)\n",                 \
+                 ##__VA_ARGS__, n_);                                         \
+   } while (0)
 #define log_info(fmt, ...)                                                   \
    do {                                                                      \
       if (log_verbosity >= 1)                                                \

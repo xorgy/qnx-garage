@@ -40,6 +40,7 @@
 #define CC_MSIX_CONFIG 0x10
 #define CC_NUM_QUEUES 0x12
 #define CC_DEVICE_STATUS 0x14
+#define CC_CONFIG_GENERATION 0x15
 #define CC_QUEUE_SELECT 0x16
 #define CC_QUEUE_SIZE 0x18
 #define CC_QUEUE_MSIX_VECTOR 0x1a
@@ -48,15 +49,14 @@
 #define CC_QUEUE_DESC 0x20
 #define CC_QUEUE_DRIVER 0x28
 #define CC_QUEUE_DEVICE 0x30
+#define CC_SIZE 0x38
 
 #define STATUS_ACKNOWLEDGE 0x01
 #define STATUS_DRIVER 0x02
 #define STATUS_DRIVER_OK 0x04
 #define STATUS_FEATURES_OK 0x08
+#define STATUS_NEEDS_RESET 0x40
 #define STATUS_FAILED 0x80
-
-#define VQ_DESC_F_NEXT 0x0001
-#define VQ_DESC_F_WRITE 0x0002
 
 #define VIRTIO_MSI_NO_VECTOR 0xffff
 
@@ -215,7 +215,7 @@ parse_caps(struct vpci *dev)
 
          switch (type) {
          case VIRTIO_PCI_CAP_COMMON_CFG:
-            if (!dev->common) {
+            if (!dev->common && len >= CC_SIZE) {
                dev->common = map_region(dev, bar, off, len);
                dev->common_len = len;
             }
@@ -245,7 +245,8 @@ parse_caps(struct vpci *dev)
             const uint64_t off64 = ((uint64_t)off_hi << 32) | off;
             const uint64_t len64 = ((uint64_t)len_hi << 32) | len;
             if (shmid < 4 && bar < 6 && dev->bar_size[bar] &&
-                off64 + len64 <= dev->bar_size[bar]) {
+                len64 <= dev->bar_size[bar] &&
+                off64 <= dev->bar_size[bar] - len64) {
                dev->shm[shmid] = (struct vpci_shm_region){
                   .present = true,
                   .phys = dev->bar_phys[bar] + off64,
@@ -415,13 +416,30 @@ vpci_close(struct vpci *dev)
 }
 
 int
+vpci_reset(struct vpci *dev)
+{
+   wr8(dev->common, CC_DEVICE_STATUS, 0);
+   /* The status reads as 0 once the reset is done. */
+   for (unsigned i = 0; i < 1000; i++) {
+      if (!rd8(dev->common, CC_DEVICE_STATUS))
+         return 0;
+      usleep(1000);
+   }
+   const uint8_t status = rd8(dev->common, CC_DEVICE_STATUS);
+   if (!status)
+      return 0;
+   log_err("the device doesn't finish its reset (status 0x%x)", status);
+   return EIO;
+}
+
+int
 vpci_negotiate(struct vpci *dev, uint64_t wanted, uint64_t required)
 {
    volatile uint8_t *cc = dev->common;
 
-   wr8(cc, CC_DEVICE_STATUS, 0);
-   for (unsigned i = 0; rd8(cc, CC_DEVICE_STATUS) != 0 && i < 1000; i++)
-      usleep(1000);
+   const int ret = vpci_reset(dev);
+   if (ret)
+      return ret;
    wr8(cc, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
    wr8(cc, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
 
@@ -481,11 +499,12 @@ vpci_setup_queue(struct vpci *dev, struct vq *vq, uint16_t index,
 
 /* Frees a queue that wasn't enabled. */
 static void
-vq_free(struct vq *vq)
+queue_free(struct vq *vq)
 {
-   dma_free(vq->ring_mem, vq->ring_size);
-   free(vq->cookies);
-   memset(vq, 0, sizeof(*vq));
+   void *mem = vq->ring_mem;
+   const size_t size = vq->ring_size;
+   vq_fini(vq);
+   dma_free(mem, size);
 }
 
 int
@@ -508,38 +527,21 @@ vpci_setup_queue_vector(struct vpci *dev, struct vq *vq, uint16_t index,
       size >>= 1;
    wr16(cc, CC_QUEUE_SIZE, size);
 
-   const size_t desc_size = sizeof(struct vq_desc) * size;
-   const size_t avail_size = sizeof(uint16_t) * (3 + size);
-   const size_t used_off = (desc_size + avail_size + 3) & ~(size_t)3;
-   const size_t used_size =
-      sizeof(uint16_t) * 3 + sizeof(struct vq_used_elem) * size;
-   vq->ring_size = used_off + used_size;
-
+   const struct vq_layout layout = vq_layout(size);
    uint64_t phys;
-   vq->ring_mem = dma_alloc(vq->ring_size, &phys);
-   if (!vq->ring_mem)
+   void *mem = dma_alloc(layout.size, &phys);
+   if (!mem)
       return ENOMEM;
-   vq->cookies = calloc(size, sizeof(void *));
-   if (!vq->cookies) {
-      dma_free(vq->ring_mem, vq->ring_size);
+   if (vq_init(vq, index, size, mem)) {
+      dma_free(mem, layout.size);
       return ENOMEM;
    }
-
-   vq->index = index;
-   vq->size = size;
-   vq->desc = vq->ring_mem;
-   vq->avail = (volatile uint16_t *)((uint8_t *)vq->ring_mem + desc_size);
-   vq->used = (volatile uint16_t *)((uint8_t *)vq->ring_mem + used_off);
-   vq->num_free = size;
-   vq->free_head = 0;
-   for (uint16_t i = 0; i < size; i++)
-      vq->desc[i].next = (uint16_t)(i + 1);
 
    const uint16_t notify_off = rd16(cc, CC_QUEUE_NOTIFY_OFF);
    const size_t notify = (size_t)notify_off * dev->notify_mult;
    if (notify + 2 > dev->notify_len) {
       log_err("queue %u notify offset %zu out of range", index, notify);
-      vq_free(vq);
+      queue_free(vq);
       return EIO;
    }
    vq->notify = (volatile uint16_t *)(dev->notify_base + notify);
@@ -549,14 +551,14 @@ vpci_setup_queue_vector(struct vpci *dev, struct vq *vq, uint16_t index,
       mb();
       if (rd16(cc, CC_QUEUE_MSIX_VECTOR) != vector) {
          log_err("queue %u: device refused MSI-X vector %u", index, vector);
-         vq_free(vq);
+         queue_free(vq);
          return EIO;
       }
    }
 
    wr64(cc, CC_QUEUE_DESC, phys);
-   wr64(cc, CC_QUEUE_DRIVER, phys + desc_size);
-   wr64(cc, CC_QUEUE_DEVICE, phys + used_off);
+   wr64(cc, CC_QUEUE_DRIVER, phys + layout.avail_off);
+   wr64(cc, CC_QUEUE_DEVICE, phys + layout.used_off);
    mb();
    wr16(cc, CC_QUEUE_ENABLE, 1);
    return 0;
@@ -578,113 +580,54 @@ vpci_fail(struct vpci *dev)
        rd8(dev->common, CC_DEVICE_STATUS) | STATUS_FAILED);
 }
 
+bool
+vpci_needs_reset(struct vpci *dev)
+{
+   return rd8(dev->common, CC_DEVICE_STATUS) & STATUS_NEEDS_RESET;
+}
+
 uint8_t
 vpci_isr(struct vpci *dev)
 {
    return rd8(dev->isr, 0);
 }
 
-void
-vpci_read_device_cfg(struct vpci *dev, size_t offset, void *data,
-                     size_t size)
+static void
+read_device_cfg(struct vpci *dev, size_t offset, uint8_t *out, size_t size)
 {
-   uint8_t *out = data;
    for (size_t i = 0; i < size; i += 4) {
-      const uint32_t v = rd32(dev->device_cfg, offset + i);
+      const uint32_t v = dev->device_cfg && offset + i < dev->device_cfg_len
+                            ? rd32(dev->device_cfg, offset + i)
+                            : 0;
       memcpy(out + i, &v, size - i < 4 ? size - i : 4);
    }
 }
 
 void
-vpci_write_device_cfg32(struct vpci *dev, size_t offset, uint32_t value)
+vpci_read_device_cfg(struct vpci *dev, size_t offset, void *data,
+                     size_t size)
 {
-   wr32(dev->device_cfg, offset, value);
-}
-
-bool
-vq_add(struct vq *vq, const struct vq_buf *bufs, unsigned out, unsigned in,
-       void *cookie)
-{
-   const unsigned n = out + in;
-   if (!n || n > vq->num_free)
-      return false;
-
-   /* The free list is threaded through next, so the chain takes the first n
-    * entries of it as they are linked.
-    */
-   const uint16_t head = vq->free_head;
-   uint16_t idx = head;
-   for (unsigned i = 0; i < n; i++) {
-      volatile struct vq_desc *d = &vq->desc[idx];
-      d->addr = bufs[i].phys;
-      d->len = bufs[i].len;
-      d->flags = (i + 1 < n ? VQ_DESC_F_NEXT : 0) |
-                 (i >= out ? VQ_DESC_F_WRITE : 0);
-      idx = d->next;
+   if (size <= 4) {
+      read_device_cfg(dev, offset, data, size);
+      return;
    }
-   vq->free_head = idx;
-   vq->num_free -= n;
-   vq->cookies[head] = cookie;
-
-   /* avail: flags, idx, ring[] */
-   vq->avail[2 + (vq->avail_idx % vq->size)] = head;
-   mb();
-   vq->avail_idx++;
-   vq->avail[1] = vq->avail_idx;
-   return true;
-}
-
-/* Orders the ring updates before a device register write. */
-static inline void
-io_wmb(void)
-{
-#if defined(__aarch64__)
-   __asm__ volatile("dsb st" ::: "memory");
-#else
-   mb();
-#endif
+   /* Several reads are of one configuration only if its generation stayed
+    * the same.
+    */
+   for (unsigned i = 0; i < 16; i++) {
+      const uint8_t before = rd8(dev->common, CC_CONFIG_GENERATION);
+      mb();
+      read_device_cfg(dev, offset, data, size);
+      mb();
+      if (rd8(dev->common, CC_CONFIG_GENERATION) == before)
+         return;
+   }
+   log_err("the device's configuration keeps changing");
 }
 
 void
-vq_kick(struct vq *vq)
+vpci_write_device_cfg32(struct vpci *dev, size_t offset, uint32_t value)
 {
-   io_wmb();
-   /* Unless the device asked not to be notified. */
-   if (!(vq->used[0] & 0x1))
-      *vq->notify = vq->index;
-}
-
-void *
-vq_get_used(struct vq *vq, uint32_t *len)
-{
-   mb();
-   if (vq->last_used == vq->used[1])
-      return NULL;
-
-   volatile struct vq_used_elem *ring =
-      (volatile struct vq_used_elem *)(vq->used + 2);
-   const struct vq_used_elem e = {
-      .id = ring[vq->last_used % vq->size].id,
-      .len = ring[vq->last_used % vq->size].len,
-   };
-   vq->last_used++;
-   if (e.id >= vq->size)
-      return NULL;
-
-   /* Return the chain to the free list. */
-   uint16_t idx = (uint16_t)e.id;
-   unsigned count = 1;
-   while (vq->desc[idx].flags & VQ_DESC_F_NEXT) {
-      idx = vq->desc[idx].next;
-      count++;
-   }
-   vq->desc[idx].next = vq->free_head;
-   vq->free_head = (uint16_t)e.id;
-   vq->num_free += count;
-
-   void *cookie = vq->cookies[e.id];
-   vq->cookies[e.id] = NULL;
-   if (len)
-      *len = e.len;
-   return cookie;
+   if (dev->device_cfg && offset < dev->device_cfg_len)
+      wr32(dev->device_cfg, offset, value);
 }

@@ -44,7 +44,7 @@ inc = include_directories('include', 'lib/virtio')
 # The virtio 1.x PCI transport the drivers share (with ECAM access where
 # there is no PCI server).
 libvirtio = static_library('virtio',
-  files('lib/virtio/vpci.c', 'lib/virtio/ecam.c'),
+  files('lib/virtio/vpci.c', 'lib/virtio/virtq.c', 'lib/virtio/ecam.c'),
   include_directories : inc,
   dependencies : [dep_pci, dep_fdt_static])
 dep_virtio = declare_dependency(link_with : libvirtio, include_directories : inc,

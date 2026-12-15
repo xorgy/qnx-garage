@@ -16,41 +16,7 @@
 
 #include <pci/pci.h>
 
-struct vq_desc {
-   uint64_t addr;
-   uint32_t len;
-   uint16_t flags;
-   uint16_t next;
-};
-
-struct vq_used_elem {
-   uint32_t id;
-   uint32_t len;
-};
-
-/* One physically contiguous piece of a request. */
-struct vq_buf {
-   uint64_t phys;
-   uint32_t len;
-};
-
-struct vq {
-   uint16_t index;
-   uint16_t size;
-   uint16_t num_free;
-   uint16_t free_head;
-   uint16_t last_used;
-   uint16_t avail_idx;
-
-   volatile struct vq_desc *desc;
-   volatile uint16_t *avail; /* flags, idx, ring[size] */
-   volatile uint16_t *used;  /* flags, idx, then struct vq_used_elem[size] */
-   void *ring_mem;
-   size_t ring_size;
-
-   void **cookies; /* per descriptor chain head */
-   volatile uint16_t *notify;
-};
+#include "virtq.h"
 
 struct vpci_shm_region {
    bool present;
@@ -104,6 +70,10 @@ void dma_free(void *ptr, size_t size);
 int vpci_open(struct vpci *dev, unsigned device_type, unsigned instance);
 void vpci_close(struct vpci *dev);
 
+/* Resets the device, after which it uses no memory of the driver's.
+ * Returns 0, or EIO if it doesn't finish.
+ */
+int vpci_reset(struct vpci *dev);
 /* Resets the device and negotiates features: the result is
  * wanted & offered, which must include required.
  */
@@ -117,10 +87,15 @@ int vpci_setup_queue_vector(struct vpci *dev, struct vq *vq, uint16_t index,
 unsigned vpci_num_queues(struct vpci *dev);
 void vpci_driver_ok(struct vpci *dev);
 void vpci_fail(struct vpci *dev);
+/* Whether the device says that it failed, and completes nothing more until
+ * it is reset.
+ */
+bool vpci_needs_reset(struct vpci *dev);
 
 /* Reads and clears the interrupt status (VIRTIO_PCI_ISR_*). */
 uint8_t vpci_isr(struct vpci *dev);
 
+/* What the device doesn't have of the configuration reads as zeros. */
 void vpci_read_device_cfg(struct vpci *dev, size_t offset, void *data,
                           size_t size);
 void vpci_write_device_cfg32(struct vpci *dev, size_t offset, uint32_t value);
@@ -128,14 +103,5 @@ void vpci_write_device_cfg32(struct vpci *dev, size_t offset, uint32_t value);
 /* Interrupt status bits of the legacy interrupt */
 #define VPCI_ISR_QUEUE 0x01
 #define VPCI_ISR_CONFIG 0x02
-
-/* Adds a chain of out device-readable then in device-writable buffers.
- * Returns false when the queue lacks free descriptors.  Does not notify.
- */
-bool vq_add(struct vq *vq, const struct vq_buf *bufs, unsigned out,
-            unsigned in, void *cookie);
-void vq_kick(struct vq *vq);
-/* Returns the cookie of the next chain the device is done with, or NULL. */
-void *vq_get_used(struct vq *vq, uint32_t *len);
 
 #endif /* VPCI_H */
