@@ -54,6 +54,11 @@ for part in "${parts[@]}"; do
     annaiki)
       [ "$arch" = x86_64 ] || { echo "annaiki: x86_64 only, skipped"; continue; }
       need cargo rustup
+      toolchain=${ANNAIKI_QNX_TOOLCHAIN:-nightly-2026-10-30}
+      sysroot=$(rustc "+$toolchain" --print sysroot 2>/dev/null) &&
+        [ -f "$sysroot/lib/rustlib/src/rust/library/Cargo.lock" ] ||
+        die "no Rust $toolchain with rust-src: rustup toolchain install $toolchain --component rust-src"
+      export ANNAIKI_QNX_TOOLCHAIN=$toolchain
       CARGO_TARGET_DIR="$work/annaiki" "$root/annaiki/qnx/build.sh" -j "$jobs"
       ;;
     *) die "no such part: $part (drivers, mesa, loader, annaiki)" ;;
