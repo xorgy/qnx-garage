@@ -64,10 +64,11 @@ enum {
 
 enum kind { KEYBOARD, POINTER, MOUSE, TOUCH, TOUCHPAD };
 
-/* Contacts a device has at once (ABS_MT_SLOT's values): QEMU's have 11, and
- * touch panels of the host's passed through a few tens at most.
+/* Contacts a device has at once (ABS_MT_SLOT's values): as many as Screen
+ * takes from an input provider (it refuses touch ids past 15, with EINVAL).
+ * QEMU's devices have 11.
  */
-#define MAX_SLOTS 64
+#define MAX_SLOTS 16
 
 struct slot {
    int id; /* tracking id, or -1 */
