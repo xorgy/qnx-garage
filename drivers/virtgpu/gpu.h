@@ -69,16 +69,22 @@ int gpu_execbuffer(struct gpu_ctx *ctx,
                    const struct virtgpu_qnx_sync_point *points,
                    gpu_read_fn read, void *cookie);
 
+/* Each wait occupies a thread of the resource manager, which needs others
+ * for what ends the waits: at most this many requests wait at once, and of
+ * one context at most GPU_MAX_CTX_WAITERS.  More fail with EAGAIN.
+ */
+#define GPU_MAX_WAITERS 192
+#define GPU_MAX_CTX_WAITERS 96
+
 /* A wait of one client request, so that it can be cancelled when the client
- * is unblocked (signalled or killed).
+ * is unblocked (signalled or killed).  The caller sets rcvid.
  */
 struct gpu_waiter {
    struct gpu_waiter *next;
    rcvid_t rcvid;
    bool cancelled;
-   /* for DCMD_VIRTGPU_CANCEL_WAIT */
-   struct gpu_ctx *ctx;
-   uint32_t token;
+   struct gpu_ctx *ctx; /* NULL if it isn't of a context's */
+   uint32_t token;      /* for DCMD_VIRTGPU_CANCEL_WAIT */
 };
 
 int gpu_wait(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait *args,

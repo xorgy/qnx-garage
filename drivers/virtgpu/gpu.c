@@ -107,6 +107,7 @@ struct gpu_ctx {
    bool initialized;
    bool dead;
    unsigned refs;
+   unsigned waiters; /* of it in g.waiters */
    uint32_t capset_id;
    uint32_t num_rings;
 
@@ -199,6 +200,7 @@ static struct {
    uint32_t bar_free_cap;
 
    struct gpu_waiter *waiters;
+   unsigned waiter_count;
 
    struct scanout scanouts[VIRTGPU_QNX_MAX_SCANOUTS];
    uint32_t scanout_count;
@@ -1694,69 +1696,98 @@ gpu_execbuffer(struct gpu_ctx *ctx, const struct virtgpu_qnx_execbuffer *args,
    return 0;
 }
 
+/* ----- waits of clients ------------------------------------------------- */
+
+/* Whether a wait is over, with what it returns in ret (0 so far). */
+typedef bool (*wait_over_fn)(const void *arg, int *ret);
+
+/* Whether the client of the request was signalled or killed.  The pulse
+ * that tells so comes once, perhaps before the request's thread is
+ * in g.waiters (gpu_cancel_wait()).
+ */
 static bool
-waits_satisfied_locked(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait *args,
-                       const struct virtgpu_qnx_sync_point *points, int *err)
+unblock_requested(rcvid_t rcvid)
 {
-   uint32_t reached = 0;
-   for (uint32_t i = 0; i < args->sync_count; i++) {
-      const struct sync *s = sync_get(ctx, points[i].handle);
-      if (!s) {
-         *err = EINVAL;
-         return true;
-      }
-      if (s->value >= points[i].value)
-         reached++;
-   }
-   return args->wait_any ? (reached > 0 || !args->sync_count)
-                         : reached == args->sync_count;
+   struct _msg_info info;
+   return MsgInfo(rcvid, &info) != -1 && (info.flags & _NTO_MI_UNBLOCK_REQ);
 }
 
-int
-gpu_wait(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait *args,
-         const struct virtgpu_qnx_sync_point *points,
-         struct gpu_waiter *waiter)
+/* Takes completions that the interrupt thread hasn't come to yet, before a
+ * wait says it timed out.  (A legacy interrupt's thread has to find them
+ * itself, to see whether the line is stuck.)
+ */
+static void
+late_look_locked(void)
 {
-   struct timespec deadline;
-   const bool forever = args->timeout_ns == UINT64_MAX;
+   if (g.pci.msix)
+      drain_locked();
+}
+
+/* Sleeps until over(arg), the timeout (relative; UINT64_MAX: none), or
+ * until the client is unblocked or cancels the wait.  Returns what over
+ * says, ETIMEDOUT, or EINTR, or EAGAIN if there are too many waits.
+ */
+static int
+wait_until_locked(struct gpu_waiter *waiter, uint64_t timeout_ns,
+                  wait_over_fn over, const void *arg)
+{
+   struct gpu_ctx *ctx = waiter->ctx;
+   int ret = 0;
+
+   if (over(arg, &ret))
+      return ret;
+   if (!timeout_ns) {
+      late_look_locked();
+      return over(arg, &ret) ? ret : ETIMEDOUT;
+   }
+
+   if (g.waiter_count >= GPU_MAX_WAITERS ||
+       (ctx && ctx->waiters >= GPU_MAX_CTX_WAITERS)) {
+      log_err_counted("refusing a wait: %u already, %u of context %u",
+                      g.waiter_count, ctx ? ctx->waiters : 0,
+                      ctx ? ctx->id : 0);
+      return EAGAIN;
+   }
+
+   /* Centuries count as forever, rather than overflow. */
+   const bool forever = timeout_ns > UINT64_MAX / 4;
+   struct timespec deadline = {0};
    if (!forever) {
       clock_gettime(CLOCK_MONOTONIC, &deadline);
-      const uint64_t ns = (uint64_t)deadline.tv_nsec + args->timeout_ns;
+      const uint64_t ns = (uint64_t)deadline.tv_nsec + timeout_ns;
       deadline.tv_sec += ns / 1000000000u;
       deadline.tv_nsec = ns % 1000000000u;
    }
 
-   pthread_mutex_lock(&g.lock);
-   ctx->refs++;
-   waiter->cancelled = false;
+   if (ctx) {
+      ctx->refs++;
+      ctx->waiters++;
+   }
+   g.waiter_count++;
    waiter->next = g.waiters;
    g.waiters = waiter;
+   waiter->cancelled = unblock_requested(waiter->rcvid);
 
-   int ret = 0;
-   for (;;) {
-      if (ctx->dead) {
-         ret = EBADF;
-         break;
-      }
+   bool timed_out = false;
+   while (!over(arg, &ret)) {
       if (waiter->cancelled) {
          ret = EINTR;
          break;
       }
-      int err = 0;
-      if (waits_satisfied_locked(ctx, args, points, &err)) {
-         ret = err;
-         break;
-      }
-      if (!args->timeout_ns) {
+      if (timed_out) {
          ret = ETIMEDOUT;
          break;
       }
       if (forever) {
          wait_locked();
-      } else if (pthread_cond_timedwait(&g.cond, &g.lock, &deadline) ==
-                 ETIMEDOUT) {
-         ret = waits_satisfied_locked(ctx, args, points, &err) ? err
-                                                               : ETIMEDOUT;
+         continue;
+      }
+      const int err = pthread_cond_timedwait(&g.cond, &g.lock, &deadline);
+      if (err == ETIMEDOUT) {
+         late_look_locked();
+         timed_out = true;
+      } else if (err && err != EINTR) {
+         ret = err;
          break;
       }
    }
@@ -1767,7 +1798,53 @@ gpu_wait(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait *args,
          break;
       }
    }
-   ctx_unref_locked(ctx);
+   g.waiter_count--;
+   if (ctx) {
+      ctx->waiters--;
+      ctx_unref_locked(ctx);
+   }
+   return ret;
+}
+
+struct sync_wait {
+   struct gpu_ctx *ctx;
+   const struct virtgpu_qnx_wait *args;
+   const struct virtgpu_qnx_sync_point *points;
+};
+
+static bool
+syncs_reached(const void *arg, int *ret)
+{
+   const struct sync_wait *w = arg;
+   if (w->ctx->dead) {
+      *ret = EBADF;
+      return true;
+   }
+   uint32_t reached = 0;
+   for (uint32_t i = 0; i < w->args->sync_count; i++) {
+      const struct sync *s = sync_get(w->ctx, w->points[i].handle);
+      if (!s) {
+         *ret = EINVAL;
+         return true;
+      }
+      if (s->value >= w->points[i].value)
+         reached++;
+   }
+   return w->args->wait_any ? (reached > 0 || !w->args->sync_count)
+                            : reached == w->args->sync_count;
+}
+
+int
+gpu_wait(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait *args,
+         const struct virtgpu_qnx_sync_point *points,
+         struct gpu_waiter *waiter)
+{
+   const struct sync_wait wait = {ctx, args, points};
+
+   pthread_mutex_lock(&g.lock);
+   waiter->ctx = ctx;
+   const int ret =
+      wait_until_locked(waiter, args->timeout_ns, syncs_reached, &wait);
    pthread_mutex_unlock(&g.lock);
    return ret;
 }
@@ -1992,49 +2069,20 @@ gpu_get_edid(struct virtgpu_qnx_get_edid *args)
    return 0;
 }
 
+static bool
+display_changed(const void *arg, int *ret)
+{
+   const uint32_t *generation = arg;
+   return g.display_generation != *generation;
+}
+
 int
 gpu_wait_display(const struct virtgpu_qnx_wait_display *args,
                  struct gpu_waiter *waiter)
 {
-   struct timespec deadline;
-   const bool forever = args->timeout_ns == UINT64_MAX;
-   if (!forever) {
-      clock_gettime(CLOCK_MONOTONIC, &deadline);
-      const uint64_t ns = (uint64_t)deadline.tv_nsec + args->timeout_ns;
-      deadline.tv_sec += ns / 1000000000u;
-      deadline.tv_nsec = ns % 1000000000u;
-   }
-
    pthread_mutex_lock(&g.lock);
-   waiter->cancelled = false;
-   waiter->next = g.waiters;
-   g.waiters = waiter;
-
-   int ret = 0;
-   while (g.display_generation == args->generation) {
-      if (waiter->cancelled) {
-         ret = EINTR;
-         break;
-      }
-      if (!args->timeout_ns) {
-         ret = ETIMEDOUT;
-         break;
-      }
-      if (forever) {
-         wait_locked();
-      } else if (pthread_cond_timedwait(&g.cond, &g.lock, &deadline) ==
-                 ETIMEDOUT) {
-         ret = g.display_generation == args->generation ? ETIMEDOUT : 0;
-         break;
-      }
-   }
-
-   for (struct gpu_waiter **w = &g.waiters; *w; w = &(*w)->next) {
-      if (*w == waiter) {
-         *w = waiter->next;
-         break;
-      }
-   }
+   const int ret = wait_until_locked(waiter, args->timeout_ns,
+                                     display_changed, &args->generation);
    pthread_mutex_unlock(&g.lock);
    return ret;
 }
@@ -2141,6 +2189,39 @@ show_resource_locked(struct virtgpu_qnx_flip *args, uint32_t sx, uint32_t sy,
    return 0;
 }
 
+struct flip_wait {
+   const struct scanout *s;
+   struct gpu_ctx *ctx;
+   uint64_t seq;
+   uint32_t token;
+};
+
+static bool
+flip_has_room(const void *arg, int *ret)
+{
+   const struct flip_wait *w = arg;
+   if (w->s->owner != w->ctx || w->ctx->dead) {
+      *ret = EBUSY;
+      return true;
+   }
+   return !w->s->switching &&
+          w->s->flip_seq - w->s->drawn_seq < MAX_FLIPS_PENDING;
+}
+
+/* Done once drawn, or when the context lost the scanout. */
+static bool
+flip_drawn(const void *arg, int *ret)
+{
+   const struct flip_wait *w = arg;
+   if (w->s->drawn_seq >= w->seq || w->s->owner != w->ctx)
+      return true;
+   if (w->ctx->dead)
+      *ret = EBADF;
+   else if (ctx_token_cancelled_locked(w->ctx, w->token))
+      *ret = EINTR;
+   return *ret != 0;
+}
+
 int
 gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
          const struct virtgpu_qnx_flip_rect *rect, struct gpu_waiter *waiter)
@@ -2180,32 +2261,14 @@ gpu_flip(struct gpu_ctx *ctx, struct virtgpu_qnx_flip *args,
     * draw (or have no window).  The client may be unblocked meanwhile, and
     * may close the blob or the context from another thread.
     */
-   if (s->switching || s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING) {
-      ctx->refs++;
-      waiter->cancelled = false;
-      waiter->next = g.waiters;
-      g.waiters = waiter;
-      while ((s->switching ||
-              s->flip_seq - s->drawn_seq >= MAX_FLIPS_PENDING) &&
-             s->owner == ctx && !ctx->dead && !waiter->cancelled)
-         wait_locked();
-      for (struct gpu_waiter **w = &g.waiters; *w; w = &(*w)->next) {
-         if (*w == waiter) {
-            *w = waiter->next;
-            break;
-         }
-      }
-      if (s->owner != ctx || ctx->dead)
-         ret = EBUSY;
-      else if (waiter->cancelled)
-         ret = EINTR;
-      else
-         ret = flip_blob_locked(ctx, args, &b);
-      ctx_unref_locked(ctx); /* (the open's reference stays, if not dead) */
-      if (ret) {
-         pthread_mutex_unlock(&g.lock);
-         return ret;
-      }
+   const struct flip_wait wait = {.s = s, .ctx = ctx};
+   waiter->ctx = ctx;
+   ret = wait_until_locked(waiter, UINT64_MAX, flip_has_room, &wait);
+   if (!ret)
+      ret = flip_blob_locked(ctx, args, &b);
+   if (ret) {
+      pthread_mutex_unlock(&g.lock);
+      return ret;
    }
 
    /* From here on the scanout is locked, and the resource stays, whatever
@@ -2244,56 +2307,18 @@ gpu_wait_flip(struct gpu_ctx *ctx, const struct virtgpu_qnx_wait_flip *args,
    if (args->scanout >= g.scanout_count)
       return EINVAL;
 
-   struct timespec deadline;
-   const bool forever = args->timeout_ns == UINT64_MAX;
-   if (!forever) {
-      clock_gettime(CLOCK_MONOTONIC, &deadline);
-      const uint64_t ns = (uint64_t)deadline.tv_nsec + args->timeout_ns;
-      deadline.tv_sec += ns / 1000000000u;
-      deadline.tv_nsec = ns % 1000000000u;
-   }
+   const struct flip_wait wait = {
+      .s = &g.scanouts[args->scanout],
+      .ctx = ctx,
+      .seq = args->seq,
+      .token = args->token,
+   };
 
    pthread_mutex_lock(&g.lock);
-   struct scanout *s = &g.scanouts[args->scanout];
-   ctx->refs++;
-   waiter->cancelled = false;
    waiter->ctx = ctx;
    waiter->token = args->token;
-   waiter->next = g.waiters;
-   g.waiters = waiter;
-
-   int ret = 0;
-   /* Done once drawn, or when the context lost the scanout. */
-   while (s->drawn_seq < args->seq && s->owner == ctx) {
-      if (ctx->dead) {
-         ret = EBADF;
-         break;
-      }
-      if (waiter->cancelled ||
-          ctx_token_cancelled_locked(ctx, args->token)) {
-         ret = EINTR;
-         break;
-      }
-      if (!args->timeout_ns) {
-         ret = ETIMEDOUT;
-         break;
-      }
-      if (forever) {
-         wait_locked();
-      } else if (pthread_cond_timedwait(&g.cond, &g.lock, &deadline) ==
-                 ETIMEDOUT) {
-         ret = s->drawn_seq < args->seq && s->owner == ctx ? ETIMEDOUT : 0;
-         break;
-      }
-   }
-
-   for (struct gpu_waiter **w = &g.waiters; *w; w = &(*w)->next) {
-      if (*w == waiter) {
-         *w = waiter->next;
-         break;
-      }
-   }
-   ctx_unref_locked(ctx);
+   const int ret =
+      wait_until_locked(waiter, args->timeout_ns, flip_drawn, &wait);
    pthread_mutex_unlock(&g.lock);
    return ret;
 }

@@ -477,7 +477,8 @@ main(int argc, char **argv)
    pattr.lo_water = 2;
    pattr.increment = 2;
    pattr.hi_water = 8;
-   pattr.maximum = 64;
+   /* Waits never take them all (GPU_MAX_WAITERS). */
+   pattr.maximum = GPU_MAX_WAITERS + 64;
    pattr.tid_name = "devg-virtgpu";
 
    thread_pool_t *pool = thread_pool_create(&pattr, POOL_FLAG_EXIT_SELF);
