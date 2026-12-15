@@ -109,7 +109,12 @@ end.)
    modifiers; tablets and mice pointer events (position on the first
    display, buttons, wheels); touch screens multitouch events; touchpads'
    two fingers scroll.  Screen runs with `input = none` (no io-hid) and
-   the SDP's `en_US_101` keymap.
+   the SDP's `en_US_101` keymap.  It can start before Screen and
+   devi-virtio-input, as services do at boot: it waits for each (60 s;
+   `-w SECONDS`, 0 for as long as it takes), logging that it does.  It lets
+   go of the keys, buttons and contacts of a device that goes away, takes
+   devices as they come, and gives them to the next Screen when Screen
+   restarts (looking every 2 s).
 
 9. **Resizing** (`screen-wm`, `drivers/screen/wm.c`, which `vm/screen.sh`
    starts with Screen).  Screen keeps its display's size, and its

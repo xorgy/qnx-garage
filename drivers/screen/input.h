@@ -16,6 +16,7 @@
 
 #include <screen/screen.h>
 
+#include "service.h"
 #include "vinput_qnx.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -63,7 +64,10 @@ enum {
 
 enum kind { KEYBOARD, POINTER, MOUSE, TOUCH, TOUCHPAD };
 
-#define MAX_SLOTS 10
+/* Contacts a device has at once (ABS_MT_SLOT's values): QEMU's have 11, and
+ * touch panels of the host's passed through a few tens at most.
+ */
+#define MAX_SLOTS 64
 
 struct slot {
    int id; /* tracking id, or -1 */
@@ -72,7 +76,8 @@ struct slot {
 };
 
 struct device {
-   int fd;
+   int fd; /* or -1: there's none of this number */
+   bool unusable; /* there's one, of nothing Screen takes */
    enum kind kind;
    char name[64];
    int min[2], max[2];
@@ -94,13 +99,15 @@ struct device {
    /* pointers */
    int buttons;
    int wheel, hwheel; /* this report's */
+   int hi_res[2]; /* what's left of a step (120ths; vertical, horizontal) */
    bool moved;
 
    /* touch */
-   int slot;
+   int slot; /* or -1: one past MAX_SLOTS */
    struct slot slots[MAX_SLOTS];
-   bool pair; /* touchpads: two fingers down, at centre, this far apart */
-   double centre[2], spread;
+   bool pair; /* touchpads: two fingers down, at center, this far apart */
+   int pair_ids[2]; /* which fingers */
+   double center[2], spread;
    double scroll[2], zoom; /* fractions of wheel steps */
 };
 
@@ -118,7 +125,9 @@ void shown(int size[2]);
 /* An absolute axis' value as a position on what's shown (of size). */
 int scale(const struct device *d, int i, int value, const int size[2]);
 
-/* Injects ev, its kind's own properties set, as type. */
+/* Injects ev, its kind's own properties set, as type (while there's a
+ * Screen to).
+ */
 void inject(screen_event_t ev, const struct device *d, int type);
 void pointer_event(const struct device *d, int wheel, int hwheel);
 

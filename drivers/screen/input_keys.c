@@ -173,6 +173,19 @@ update_modifiers(const struct device *devices, int n)
    modifiers = mods;
 }
 
+/* The modifiers the keyboard's held keys hold (of both Shifts, say, either
+ * may be let go of first).
+ */
+static int
+held_modifiers(const struct device *d)
+{
+   int mods = 0;
+   for (int code = 0; code < (int)ARRAY_SIZE(keys); code++)
+      if (d->down[code / 8] & (1 << (code % 8)))
+         mods |= modifier_of(d->down_cap[code]);
+   return mods;
+}
+
 static void
 key_inject(const struct device *d, int code, uint32_t cap, uint32_t sym, bool down, bool repeat)
 {
@@ -240,7 +253,7 @@ key_event(struct device *d, struct device *devices, int n, int code, int value)
     * keyboard says the locks, they follow the host's.)
     */
    if (mod)
-      d->mods = down ? d->mods | mod : d->mods & ~mod;
+      d->mods = held_modifiers(d);
    if (down && !d->locks_said) {
       if (cap == KEYCODE_CAPS_LOCK)
          d->locks ^= KEYMOD_CAPS_LOCK;
