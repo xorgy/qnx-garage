@@ -77,4 +77,5 @@ QNX_VM=work/vm-x86_64 vm/qmp-input.py -g 1920x1080 tap 300 64 sleep 500 type lan
 
 `GARAGE_ARCH=aarch64` builds and runs the drivers, Venus and Screen on
 QEMU's `virt` machine.  On an x86 host it's emulated (TCG), and slow;
-annaiki is x86_64 only.
+annaiki is x86_64 only.  `GARAGE_ARCH=aarch64 scripts/check.sh` passes there
+too, in a minute or so.
