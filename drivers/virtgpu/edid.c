@@ -35,8 +35,11 @@ add_mode(struct virtgpu_qnx_display *d, uint32_t width, uint32_t height,
          return;
       }
    }
-   if (d->mode_count == VIRTGPU_QNX_MAX_MODES)
-      return;
+   if (d->mode_count == VIRTGPU_QNX_MAX_MODES) {
+      if (!preferred)
+         return;
+      d->mode_count--; /* the preferred one is worth the last's place */
+   }
    const struct virtgpu_qnx_mode m = {
       .width = width,
       .height = height,
